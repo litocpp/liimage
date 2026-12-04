@@ -33,6 +33,14 @@ auto rounded_dimension(u64 numerator, u64 denominator) noexcept -> u32 {
     const auto rounded = (numerator + denominator / u64(2)) / denominator;
     return u32(static_cast<rstd::uint32_t>(rstd::cmp::max(rounded, u64(1)).to_primitive()));
 }
+
+auto jpeg_thumbnail_scale(ImageInfo source, u32 width, u32 height) noexcept -> lijpeg::Scale {
+    const auto shrink = rstd::min(source.width / width, source.height / height);
+    if (shrink >= u32(16)) return lijpeg::Scale::Eighth;
+    if (shrink >= u32(8)) return lijpeg::Scale::Quarter;
+    if (shrink >= u32(4)) return lijpeg::Scale::Half;
+    return lijpeg::Scale::Full;
+}
 } // namespace
 
 auto raster(u32 width, u32 height, licolor::PixelFormat format, usize limit)
@@ -316,12 +324,31 @@ auto Image::thumbnail(u32 max_width, u32 max_height) && -> ImageResult<Image> {
 
     const auto width_product  = u64(info.width.to_primitive()) * u64(max_height.to_primitive());
     const auto height_product = u64(info.height.to_primitive()) * u64(max_width.to_primitive());
+    auto       width          = max_width;
+    auto       height         = max_height;
     if (width_product >= height_product) {
-        const auto height = rounded_dimension(height_product, u64(info.width.to_primitive()));
-        return rstd::move(*this).resize(max_width, height);
+        height = rounded_dimension(height_product, u64(info.width.to_primitive()));
+    } else {
+        width = rounded_dimension(width_product, u64(info.height.to_primitive()));
     }
-    const auto width = rounded_dimension(width_product, u64(info.height.to_primitive()));
-    return rstd::move(*this).resize(width, max_height);
+
+    if (state_->jpeg.is_some() && state_->source.access == Access::ForwardRows &&
+        state_->view.x == u32() && state_->view.y == u32() && info.width == state_->source.width &&
+        info.height == state_->source.height) {
+        const auto scale = jpeg_thumbnail_scale(info, width, height);
+        if (scale != lijpeg::Scale::Full) {
+            auto configured = state_->jpeg->set_scale(scale);
+            if (configured.is_err()) return Err(Error::Jpeg(configured.unwrap_err()));
+            const auto decoded          = state_->jpeg->output_info();
+            auto       input            = Image(rstd::exchange(state_, nullptr));
+            input.state_->source.width  = decoded.width;
+            input.state_->source.height = decoded.height;
+            input.state_->view.width    = decoded.width;
+            input.state_->view.height   = decoded.height;
+            return rstd::move(input).resize(width, height);
+        }
+    }
+    return rstd::move(*this).resize(width, height);
 }
 
 auto Image::region() && -> ImageResult<Region> {

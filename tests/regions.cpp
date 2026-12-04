@@ -93,6 +93,44 @@ auto vertical_jpeg(bool progressive = false) -> Vec<u8> {
 }
 } // namespace
 
+TEST(ImageRegions, ThumbnailUsesReducedJpegBandsWithinWorkingLimit) {
+    auto bytes = jpeg_with_quantizer();
+    bytes.extend_from_slice(
+        "\xff\xc0\x00\x0b\x08\x00\x23\x00\x21\x01\x01\x11\x00"
+        "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+        "\x28\xa2\x8a\x28\xa2\x8a\x28\xa2\x8a\x28\xa2\x8a\x28\xa2\x8a\x28\xa2\x8a\x2b"
+        "\xff\xd9"_bytes);
+    liimage::Limits limits;
+    limits.max_raster_bytes           = usize();
+    limits.max_working_bytes          = usize(1800);
+    limits.allow_full_decode_fallback = false;
+    constexpr liimage::Rect rect { u32(), u32(), u32(2), u32(2) };
+    auto                    output =
+        licolor::PixelBuffer::make(rect.width, rect.height, licolor::PixelFormat::Gray8, usize(4))
+            .unwrap();
+    usize position {};
+    auto  opened =
+        liimage::Image::open(ShortReader { bytes.as_slice(), &position, usize(1) }, limits);
+    ASSERT_TRUE(opened.is_ok());
+    auto thumb = opened.unwrap().thumbnail(rect.width, rect.height);
+    ASSERT_TRUE(thumb.is_ok());
+    auto region = thumb.unwrap().region().unwrap();
+    EXPECT_TRUE(region.info().access == liimage::Access::ForwardRows);
+    ASSERT_TRUE(region.prepare_to(rect, output.view_mut()).is_ok());
+    EXPECT_EQ(output.bytes(), "\x80\x80\x80\x80"_bytes);
+    EXPECT_TRUE(region.finish().is_ok());
+    EXPECT_EQ(position, bytes.len());
+
+    auto full_source = liimage::Image::open(bytes.as_slice(), limits);
+    ASSERT_TRUE(full_source.is_ok());
+    auto full_resize = full_source.unwrap().resize(rect.width, rect.height);
+    ASSERT_TRUE(full_resize.is_ok());
+    auto full_region = full_resize.unwrap().region().unwrap();
+    auto full        = full_region.prepare_to(rect, output.view_mut());
+    ASSERT_TRUE(full.is_err());
+    EXPECT_TRUE(full.unwrap_err().is_Jpeg());
+}
+
 TEST(ImageRegions, ShortStreamCropsTallPngWithRowBuffers) {
     auto input      = sample_png(u32(19), u32(700), lipng::Interlace::None);
     auto compressed = lipng::encode(input, { .idat_chunk_bytes = u32(13) });

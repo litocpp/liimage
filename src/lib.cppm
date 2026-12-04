@@ -120,6 +120,7 @@ public:
     // unless the dimensions are unchanged.
     auto resize(u32 width, u32 height) && -> ImageResult<Image>;
     // Fits within the box, preserving aspect ratio to the nearest pixel without enlarging.
+    // An uncropped baseline JPEG may be decoded at reduced resolution.
     auto thumbnail(u32 max_width, u32 max_height) && -> ImageResult<Image>;
     auto region() && -> ImageResult<Region>;
     auto materialize() && -> ImageResult<licolor::PixelBuffer>;

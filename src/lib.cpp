@@ -479,4 +479,12 @@ auto Image::write_png(mut_ref<dyn<rstd::io::Write>> sink,
     if (finished.is_err()) return Err(Error::Png(finished.unwrap_err()));
     return Ok(empty {});
 }
+auto Image::write_bmp(mut_ref<dyn<rstd::io::Write>> sink,
+                      usize                         max_output_bytes) && -> ImageResult<empty> {
+    if (! state_) return Err(Error::InvalidState());
+    const auto working = state_->limits.max_working_bytes;
+    auto       region  = raw_region(state_);
+    if (region.is_err()) return Err(region.unwrap_err());
+    return write_bmp_pixels(region.unwrap(), sink, working, max_output_bytes);
+}
 } // namespace liimage

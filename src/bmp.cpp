@@ -4,153 +4,129 @@ using namespace rstd::prelude;
 
 namespace liimage
 {
-namespace
-{
 namespace io = rstd::io;
 
-struct Channel {
-    unsigned shift {}, maximum {};
-
-    auto sample(unsigned pixel) const noexcept -> byte {
-        const auto value  = (pixel >> shift) & maximum;
-        auto       scaled = (rstd::uint64_t(value) * 255 + maximum / 2) / maximum;
-        return static_cast<byte>(scaled);
+template<typename Reader>
+auto discard_bmp_bytes(Reader& reader, u64 count) -> io::Result<empty> {
+    array<u8, 512> scratch {};
+    while (count != u64()) {
+        const auto chunk = rstd::min(count, u64(512));
+        auto       read  = io::read_exact(
+            reader, scratch.as_mut_slice().subslice(usize(), usize(chunk.to_primitive())));
+        if (read.is_err()) return read;
+        count -= chunk;
     }
-};
-
-struct Color {
-    byte red {}, green {}, blue {};
-};
-
-struct Bitmap {
-    ImageInfo info;
-    u64       pixel_offset, stride, file_end;
-    unsigned  bits {}, color_count {};
-    bool      top_down {}, bgr {};
-    Channel   channels[4] {};
-    Color     colors[256] {};
-};
-
-auto little_endian(const byte* bytes, unsigned count) noexcept -> unsigned {
-    unsigned value = 0;
-    for (unsigned i = 0; i < count; ++i) value |= unsigned(bytes[i]) << (i * 8);
-    return value;
+    return Ok(empty {});
 }
 
-auto read_bytes(Box<dyn<io::Read>>& reader, mut_ref<u8[]> output) -> ImageResult<empty> {
+template<typename Reader>
+struct BmpPayloadInput {
+    Reader input;
+    u64    skip, remaining;
+    bool   exact;
+};
+} // namespace liimage
+
+namespace rstd
+{
+template<typename Reader>
+struct Impl<io::Read, liimage::BmpPayloadInput<Reader>>
+    : DefaultInImpl<io::Read, liimage::BmpPayloadInput<Reader>> {
+    auto read(mut_ref<u8[]> output) -> io::Result<usize> {
+        auto& source = this->self();
+        if (output.is_empty() || source.remaining == u64()) return Ok(usize());
+        if (source.skip != u64()) {
+            auto skipped = liimage::discard_bmp_bytes(source.input, source.skip);
+            if (skipped.is_err()) return Err(skipped.unwrap_err());
+            source.skip = u64();
+        }
+        const auto size =
+            usize(rstd::min(source.remaining, u64(output.len().to_primitive())).to_primitive());
+        auto read = rstd::as<io::Read>(source.input).read(output.subslice(usize(), size));
+        if (read.is_err()) return read;
+        const auto count = read.unwrap();
+        if (count > size) return Err(io::Error::from_kind({ io::ErrorKind::InvalidData }));
+        if (count == usize() && source.exact)
+            return Err(io::Error::from_kind({ io::ErrorKind::UnexpectedEof }));
+        source.remaining -= u64(count.to_primitive());
+        return Ok(count);
+    }
+};
+} // namespace rstd
+
+namespace liimage
+{
+auto read_bmp_bytes(Box<dyn<io::Read>>& reader, mut_ref<u8[]> output) -> ImageResult<empty> {
     auto result = io::read_exact(reader, output);
     if (result.is_err()) return Err(Error::Io(result.unwrap_err()));
     return Ok(empty {});
 }
 
+namespace
+{
 auto unexpected_eof() -> Error {
     return Error::Io(io::Error::from_kind({ io::ErrorKind::UnexpectedEof }));
 }
 
-auto read_bitmap(Box<dyn<io::Read>>& reader, slice<u8> prefix, u64 limit, u64& position)
-    -> ImageResult<Bitmap> {
-    constexpr usize fixed_prefix(18);
-    if (limit < u64(fixed_prefix.to_primitive())) return Err(Error::LimitExceeded());
-    array<u8, 138> bytes {};
-    rstd::mem::memcpy(bytes.as_mut_slice().as_raw_ptr(), prefix.as_raw_ptr(), prefix.len());
-    auto read = read_bytes(
-        reader, bytes.as_mut_slice().subslice(prefix.len(), fixed_prefix - prefix.len()));
-    if (read.is_err()) return Err(read.unwrap_err());
-    const auto* data     = bytes.as_slice().as_raw_ptr();
-    const auto  dib_size = little_endian(data + 14, 4);
-    if (dib_size != 40 && dib_size != 52 && dib_size != 56 && dib_size != 108 && dib_size != 124)
-        return Err(Error::UnsupportedBmp());
-    const auto header_end = usize(14 + dib_size);
-    const auto data_start = u64(little_endian(data + 10, 4));
-    if (data_start < u64(header_end.to_primitive())) return Err(Error::InvalidBmp());
-    if (data_start > limit) return Err(Error::LimitExceeded());
-    read =
-        read_bytes(reader, bytes.as_mut_slice().subslice(fixed_prefix, header_end - fixed_prefix));
-    if (read.is_err()) return Err(read.unwrap_err());
-    position = u64(header_end.to_primitive());
-
-    const auto width         = static_cast<rstd::int32_t>(little_endian(data + 18, 4));
-    const auto signed_height = static_cast<rstd::int32_t>(little_endian(data + 22, 4));
-    const auto bits          = little_endian(data + 28, 2);
-    const auto compression   = little_endian(data + 30, 4);
-    const bool masks         = compression == 3 || compression == 6;
-    if (width <= 0 || signed_height == 0 || little_endian(data + 26, 2) != 1)
-        return Err(Error::InvalidBmp());
-    if (compression != 0 && ! masks) return Err(Error::UnsupportedBmp());
-    if (masks ? bits != 16 && bits != 32
-              : bits != 1 && bits != 4 && bits != 8 && bits != 16 && bits != 24 && bits != 32)
-        return Err(Error::UnsupportedBmp());
-
-    Bitmap bmp {};
-    bmp.top_down      = signed_height < 0;
-    const auto height = bmp.top_down ? -rstd::int64_t(signed_height) : rstd::int64_t(signed_height);
-    bmp.info          = { u32(width), u32(height), licolor::PixelFormat::Rgb8, Format::Bmp };
-    bmp.bits          = bits;
-    bmp.pixel_offset  = data_start;
-    bmp.stride        = ((u64(width) * u64(bits) + u64(31)) / u64(32)) * u64(4);
-    const auto pixel_end = data_start + bmp.stride * u64(height);
-    const auto declared  = u64(little_endian(data + 2, 4));
-    if (declared != u64() && declared < pixel_end) return Err(Error::InvalidBmp());
-    bmp.file_end = declared == u64() ? pixel_end : declared;
-    if (bmp.file_end > limit) return Err(Error::LimitExceeded());
-
-    if (bits <= 8) {
-        const auto declared_colors = little_endian(data + 46, 4);
-        const auto max_colors      = 1u << bits;
-        bmp.color_count            = declared_colors == 0 ? max_colors : declared_colors;
-        if (bmp.color_count > max_colors || u64(bmp.color_count * 4) > data_start - position)
-            return Err(Error::InvalidBmp());
-        array<u8, 1024> table {};
-        auto entries = table.as_mut_slice().subslice(usize(), usize(bmp.color_count * 4));
-        read         = read_bytes(reader, entries);
-        if (read.is_err()) return Err(read.unwrap_err());
-        const auto* p = table.as_slice().as_raw_ptr();
-        for (unsigned i = 0; i < bmp.color_count; ++i, p += 4) bmp.colors[i] = { p[2], p[1], p[0] };
-        position += u64(bmp.color_count * 4);
-        return Ok(bmp);
-    }
-
-    unsigned values[4] { 0xff0000, 0x00ff00, 0x0000ff, 0 };
-    if (bits == 16) {
-        values[0] = 0x7c00;
-        values[1] = 0x03e0;
-        values[2] = 0x001f;
-    }
-    if (masks) {
-        array<u8, 16> external {};
-        unsigned      count  = dib_size >= 56 ? 4 : 3;
-        const byte*   fields = data + 54;
-        if (dib_size == 40) {
-            count           = compression == 6 ? 4 : 3;
-            const auto size = usize(count * 4);
-            if (u64(size.to_primitive()) > data_start - position) return Err(Error::InvalidBmp());
-            read = read_bytes(reader, external.as_mut_slice().subslice(usize(), size));
-            if (read.is_err()) return Err(read.unwrap_err());
-            fields = external.as_slice().as_raw_ptr();
-            position += u64(size.to_primitive());
+auto drain_payload(Box<dyn<io::Read>>& input) -> ImageResult<empty> {
+    array<u8, 512> scratch {};
+    while (true) {
+        auto ready = input->read(scratch.as_mut_slice());
+        if (ready.is_err()) {
+            auto error = ready.unwrap_err();
+            if (error.kind() == io::ErrorKind { io::ErrorKind::Interrupted }) continue;
+            return Err(Error::Io(rstd::move(error)));
         }
-        for (unsigned i = 0; i < count; ++i) values[i] = little_endian(fields + 4 * i, 4);
-        if (compression == 6 && values[3] == 0) return Err(Error::InvalidBmp());
-    } else if (dib_size >= 108 && (bits == 16 || bits == 32)) {
-        values[3] = little_endian(data + 66, 4);
+        if (ready.unwrap() == usize()) return Ok(empty {});
     }
-
-    unsigned used = 0;
-    for (unsigned i = 0; i < 4; ++i) {
-        const auto mask = values[i];
-        if (i == 3 && mask == 0) break;
-        if (mask == 0 || (used & mask) != 0 || (rstd::uint64_t(mask) >> bits) != 0)
-            return Err(Error::InvalidBmp());
-        const auto shift   = unsigned(__builtin_ctz(mask));
-        const auto maximum = mask >> shift;
-        if ((maximum & (maximum + 1)) != 0) return Err(Error::InvalidBmp());
-        bmp.channels[i] = { shift, maximum };
-        used |= mask;
-    }
-    if (values[3] != 0) bmp.info.pixel_format = licolor::PixelFormat::Rgba8;
-    bmp.bgr = bits >= 24 && ! masks && values[3] == 0;
-    return Ok(bmp);
 }
+
+auto bmp_payload(const Bitmap&         bitmap,
+                 Box<dyn<io::Read>>    input,
+                 Option<io::ReadRange> range,
+                 Limits                limits,
+                 u64                   position) -> ImageResult<Box<dyn<io::Read>>> {
+    const bool exact = bitmap.payload_end != u64();
+    const auto end   = exact             ? bitmap.payload_end
+                       : range.is_some() ? range->len()
+                                         : u64(limits.max_input_bytes.to_primitive());
+    if (end < bitmap.pixel_offset) return Err(unexpected_eof());
+    const auto count = end - bitmap.pixel_offset;
+    if (range.is_some()) {
+        auto body = range->subrange(bitmap.pixel_offset, count);
+        if (body.is_err()) return Err(Error::Io(body.unwrap_err()));
+        auto boxed = Box<dyn<io::Read>>::try_make(
+            BmpPayloadInput { body.unwrap().into_reader(), u64(), count, exact });
+        if (boxed.is_err()) return Err(Error::Allocation());
+        return Ok(boxed.unwrap());
+    }
+    auto boxed = Box<dyn<io::Read>>::try_make(
+        BmpPayloadInput { rstd::move(input), bitmap.pixel_offset - position, count, exact });
+    if (boxed.is_err()) return Err(Error::Allocation());
+    return Ok(boxed.unwrap());
+}
+
+struct EmbeddedBmp : ProducerDefaults {
+    Producer codec;
+
+    explicit EmbeddedBmp(Producer codec): codec(rstd::move(codec)) {}
+
+    auto status() const -> ProducerStatus {
+        auto info         = codec->status();
+        info.image.format = Format::Bmp;
+        return info;
+    }
+    auto prepare(Rect rect, licolor::PixelViewMut output) -> ImageResult<empty> {
+        return codec->prepare(rect, output);
+    }
+    auto finish() -> ImageResult<empty> { return codec->finish(); }
+    auto shrink_on_load(u32 width, u32 height) -> ImageResult<empty> {
+        return codec->shrink_on_load(width, height);
+    }
+    auto take_pixels(usize limit) -> ImageResult<Option<licolor::PixelBuffer>> {
+        return codec->take_pixels(limit);
+    }
+};
 
 class BmpProducer : public ProducerDefaults {
     Bitmap                       bitmap_;
@@ -162,14 +138,10 @@ class BmpProducer : public ProducerDefaults {
     u32                          next_row_ {};
 
     auto skip_to(u64 offset) -> ImageResult<empty> {
-        array<u8, 512> scratch {};
-        while (position_ < offset) {
-            const auto count   = rstd::min(offset - position_, u64(512));
-            auto       skipped = read_bytes(
-                *stream_, scratch.as_mut_slice().subslice(usize(), usize(count.to_primitive())));
-            if (skipped.is_err()) return skipped;
-            position_ += count;
-        }
+        if (position_ >= offset) return Ok(empty {});
+        auto skipped = discard_bmp_bytes(*stream_, offset - position_);
+        if (skipped.is_err()) return Err(Error::Io(skipped.unwrap_err()));
+        position_ = offset;
         return Ok(empty {});
     }
 
@@ -186,7 +158,7 @@ class BmpProducer : public ProducerDefaults {
         if (offset < position_) return Err(Error::UnsupportedAccess());
         auto skipped = skip_to(offset);
         if (skipped.is_err()) return skipped;
-        auto read = read_bytes(*stream_, output);
+        auto read = read_bmp_bytes(*stream_, output);
         if (read.is_err()) return read;
         position_ += count;
         return Ok(empty {});
@@ -243,13 +215,8 @@ class BmpProducer : public ProducerDefaults {
         return Ok(empty {});
     }
 
-    auto load() -> ImageResult<empty> {
-        if (pixels_.is_some()) return Ok(empty {});
-        if (! limits_.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
+    auto read_bottom_up(licolor::PixelBuffer& pixels) -> ImageResult<empty> {
         const auto info = bitmap_.info;
-        auto created = raster(info.width, info.height, info.pixel_format, limits_.max_raster_bytes);
-        if (created.is_err()) return Err(created.unwrap_err());
-        auto pixels = created.unwrap();
         for (auto y = info.height; y != u32();) {
             --y;
             auto row = pixels.view_mut().row(y);
@@ -257,8 +224,29 @@ class BmpProducer : public ProducerDefaults {
             auto read = read_row(u32(), y, info.width, row.unwrap());
             if (read.is_err()) return read;
         }
-        auto done = skip_to(bitmap_.file_end);
-        if (done.is_err()) return done;
+        return skip_to(bitmap_.file_end);
+    }
+
+    auto load() -> ImageResult<empty> {
+        if (pixels_.is_some()) return Ok(empty {});
+        if (! limits_.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
+        const auto info = bitmap_.info;
+        auto created = raster(info.width, info.height, info.pixel_format, limits_.max_raster_bytes);
+        if (created.is_err()) return Err(created.unwrap_err());
+        auto pixels = created.unwrap();
+        if (bitmap_.encoding == BmpEncoding::Dib) {
+            auto read = read_bottom_up(pixels);
+            if (read.is_err()) return read;
+        } else {
+            auto read =
+                decode_bmp_runs(bitmap_, *stream_, pixels.view_mut(), limits_.max_working_bytes);
+            if (read.is_err()) return read;
+            if (bitmap_.payload_end != u64()) {
+                auto done = drain_payload(*stream_);
+                if (done.is_err()) return done;
+            }
+            stream_ = None();
+        }
         pixels_             = Some(rstd::move(pixels));
         bitmap_.info.access = Access::Random;
         return Ok(empty {});
@@ -273,7 +261,9 @@ public:
         : bitmap_(bitmap), limits_(limits), range_(rstd::move(range)), position_(position) {
         if (range_.is_none()) {
             stream_             = Some(rstd::move(stream));
-            bitmap_.info.access = bitmap_.top_down ? Access::ForwardRows : Access::Materialize;
+            bitmap_.info.access = bitmap_.encoding == BmpEncoding::Dib && bitmap_.top_down
+                                      ? Access::ForwardRows
+                                      : Access::Materialize;
         }
     }
 
@@ -306,6 +296,7 @@ public:
     }
 
     auto finish() -> ImageResult<empty> {
+        if (bitmap_.encoding != BmpEncoding::Dib) return load();
         if (range_.is_some()) {
             array<u8, 1> tail {};
             return read_at(bitmap_.file_end - u64(1), tail.as_mut_slice());
@@ -337,6 +328,22 @@ auto open_bmp(Box<dyn<io::Read>>    input,
     if (parsed.is_err()) return Err(parsed.unwrap_err());
     auto bitmap = parsed.unwrap();
     if (range.is_some() && bitmap.file_end > range->len()) return Err(unexpected_eof());
+    if (bitmap.encoding != BmpEncoding::Dib) {
+        auto payload = bmp_payload(bitmap, rstd::move(input), rstd::move(range), limits, position);
+        if (payload.is_err()) return Err(payload.unwrap_err());
+        if (bitmap.encoding == BmpEncoding::Png || bitmap.encoding == BmpEncoding::Jpeg) {
+            const auto format = bitmap.encoding == BmpEncoding::Png ? Format::Png : Format::Jpeg;
+            auto       opened = open_codec_source(payload.unwrap(), format, limits);
+            if (opened.is_err()) return Err(opened.unwrap_err());
+            auto       codec = opened.unwrap();
+            const auto info  = codec->status().image;
+            if (info.width != bitmap.info.width || info.height != bitmap.info.height)
+                return Err(Error::InvalidBmp());
+            return make_producer<EmbeddedBmp>(rstd::move(codec));
+        }
+        return make_producer<BmpProducer>(
+            bitmap, limits, Option<io::ReadRange> {}, payload.unwrap(), u64());
+    }
     return make_producer<BmpProducer>(
         bitmap, limits, rstd::move(range), rstd::move(input), position);
 }

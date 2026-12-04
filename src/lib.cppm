@@ -149,6 +149,9 @@ public:
     // On error the sink can contain an incomplete PNG.
     auto write_png(mut_ref<dyn<rstd::io::Write>> sink,
                    usize max_output_bytes = usize(256 * 1024 * 1024)) && -> ImageResult<empty>;
+    // Writes uncompressed top-down BMP, preserving 8-bit samples and straight alpha.
+    auto write_bmp(mut_ref<dyn<rstd::io::Write>> sink,
+                   usize max_output_bytes = usize(256 * 1024 * 1024)) && -> ImageResult<empty>;
 };
 } // namespace liimage
 
@@ -226,5 +229,6 @@ struct Impl<error::Error, liimage::Error> : DefaultInImpl<error::Error, liimage:
 } // namespace rstd
 
 #include "node.hpp"
+#include "bmp.hpp"
 #include "resize.hpp"
 #include "tile.hpp"

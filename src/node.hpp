@@ -61,6 +61,8 @@ struct PipelineAccess {
 
 auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits,
                  Option<rstd::io::ReadRange> range = {}) -> ImageResult<Producer>;
+auto open_codec_source(Box<dyn<rstd::io::Read>> input, Format format, Limits limits)
+    -> ImageResult<Producer>;
 auto matches_bmp_signature(slice<u8> prefix) noexcept -> bool;
 auto open_bmp(Box<dyn<rstd::io::Read>> input, slice<u8> prefix,
               Option<rstd::io::ReadRange> range, Limits limits) -> ImageResult<Producer>;

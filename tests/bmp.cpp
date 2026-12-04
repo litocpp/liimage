@@ -1,5 +1,6 @@
 #include <rstd/test/gtest.hpp>
 import liimage;
+import lipng;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -209,7 +210,7 @@ TEST(Bmp, ExpandsBitfieldsAndIgnoresReservedByteInBiRgb) {
 }
 
 TEST(Bmp, RejectsUnsupportedLayoutAndTruncatedOrInvalidData) {
-    auto bad         = bmp(1, 1, 8, 1, "\x01\x00\0\0"_bytes);
+    auto bad         = bmp(1, 1, 8, 99, "\x01\x00\0\0"_bytes);
     auto unsupported = liimage::Image::open(bad.as_slice());
     ASSERT_TRUE(unsupported.is_err());
     EXPECT_TRUE(unsupported.unwrap_err().is_UnsupportedBmp());
@@ -236,4 +237,88 @@ TEST(Bmp, RejectsUnsupportedLayoutAndTruncatedOrInvalidData) {
     auto limit             = liimage::Image::open(ShortInput { bytes.as_slice() }, limits);
     ASSERT_TRUE(limit.is_err());
     EXPECT_TRUE(limit.unwrap_err().is_LimitExceeded());
+}
+
+TEST(Bmp, ReadsCoreRgbTriplesAndShortOs2Header) {
+    const auto core       = "BM\x1a\0\0\0\0\0\0\0\x20\0\0\0"
+                            "\x0c\0\0\0\x03\0\x01\0\x01\0\x01\0"
+                            "\x03\x02\x01\x09\x08\x07\xa0\0\0\0"_bytes;
+    auto       core_image = liimage::Image::open(core);
+    ASSERT_TRUE(core_image.is_ok());
+    auto core_pixels = core_image.unwrap().materialize().unwrap();
+    EXPECT_EQ(core_pixels.bytes(), "\x07\x08\x09\x01\x02\x03\x07\x08\x09"_bytes);
+
+    const auto os2       = "BM\x1e\0\0\0\0\0\0\0\x1e\0\0\0"
+                           "\x10\0\0\0\x03\0\0\0\x01\0\0\0\x01\0\x18\0"
+                           "\x03\x02\x01\x06\x05\x04\x09\x08\x07zzz"_bytes;
+    auto       os2_image = liimage::Image::open(os2);
+    ASSERT_TRUE(os2_image.is_ok());
+    auto os2_pixels = os2_image.unwrap().materialize().unwrap();
+    EXPECT_EQ(os2_pixels.bytes(), top_rgb);
+}
+
+TEST(Bmp, EmbeddedPngUsesItsDeclaredRangeAndValidatesDimensions) {
+    lipng::Image png;
+    png.header = { u32(3), u32(1), lipng::ColorType::Rgb, u8(8), lipng::Interlace::None };
+    png.pixels.extend_from_slice(top_rgb);
+    auto payload = lipng::encode(png).unwrap();
+    auto bytes   = bmp(3, 1, 0, 5, payload.as_slice(), "gap"_bytes);
+    bytes.extend_from_slice("after the PNG payload"_bytes);
+    const auto size = bytes.len().to_primitive();
+    for (unsigned i = 0; i < 4; ++i) bytes[usize(2 + i)] = u8((size >> (8 * i)) & 255);
+
+    liimage::Limits limits;
+    limits.max_raster_bytes           = usize();
+    limits.allow_full_decode_fallback = false;
+    auto opened = liimage::Image::open(ShortInput { bytes.as_slice() }, limits);
+    ASSERT_TRUE(opened.is_ok());
+    auto image = opened.unwrap();
+    EXPECT_TRUE(image.info().format == liimage::Format::Bmp);
+    EXPECT_TRUE(image.info().access == liimage::Access::Windowed);
+    auto region = rstd::move(image).region().unwrap();
+    auto output =
+        licolor::PixelBuffer::make(u32(3), u32(1), licolor::PixelFormat::Rgb8, usize(9)).unwrap();
+    ASSERT_TRUE(region.prepare_to({ u32(), u32(), u32(3), u32(1) }, output.view_mut()).is_ok());
+    EXPECT_EQ(output.bytes(), top_rgb);
+    EXPECT_TRUE(region.finish().is_ok());
+
+    auto wrong    = bmp(4, 1, 0, 5, payload.as_slice());
+    auto mismatch = liimage::Image::open(wrong.as_slice());
+    ASSERT_TRUE(mismatch.is_err());
+    EXPECT_TRUE(mismatch.unwrap_err().is_InvalidBmp());
+
+    const auto truncated = payload.len().to_primitive() - 1;
+    for (unsigned i = 0; i < 4; ++i) bytes[usize(34 + i)] = u8((truncated >> (8 * i)) & 255);
+    auto clipped = liimage::Image::open(bytes.as_slice());
+    ASSERT_TRUE(clipped.is_ok());
+    auto failed = clipped.unwrap().materialize();
+    ASSERT_TRUE(failed.is_err());
+    EXPECT_TRUE(failed.unwrap_err().is_Png());
+}
+
+TEST(Bmp, EmbeddedJpegKeepsScaledDecodeForThumbnail) {
+    Vec<u8> jpeg;
+    jpeg.extend_from_slice("\xff\xd8\xff\xdb\x00\x43\x00"_bytes);
+    for (unsigned i = 0; i < 64; ++i) jpeg.push(u8(8));
+    jpeg.extend_from_slice(
+        "\xff\xc0\x00\x0b\x08\x00\x23\x00\x21\x01\x01\x11\x00"
+        "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+        "\x28\xa2\x8a\x28\xa2\x8a\x28\xa2\x8a\x28\xa2\x8a\x28\xa2\x8a\x28\xa2\x8a\x2b"
+        "\xff\xd9"_bytes);
+    auto            bytes = bmp(33, 35, 0, 4, jpeg.as_slice());
+    liimage::Limits limits;
+    limits.max_raster_bytes           = usize();
+    limits.max_working_bytes          = usize(1800);
+    limits.allow_full_decode_fallback = false;
+    auto opened                       = liimage::Image::open(bytes.as_slice(), limits);
+    ASSERT_TRUE(opened.is_ok());
+    auto thumb = opened.unwrap().thumbnail(u32(2), u32(2));
+    ASSERT_TRUE(thumb.is_ok());
+    auto region = thumb.unwrap().region().unwrap();
+    EXPECT_TRUE(region.info().format == liimage::Format::Bmp);
+    auto output =
+        licolor::PixelBuffer::make(u32(2), u32(2), licolor::PixelFormat::Gray8, usize(4)).unwrap();
+    ASSERT_TRUE(region.prepare_to({ u32(), u32(), u32(2), u32(2) }, output.view_mut()).is_ok());
+    EXPECT_EQ(output.bytes(), "\x80\x80\x80\x80"_bytes);
+    EXPECT_TRUE(region.finish().is_ok());
 }

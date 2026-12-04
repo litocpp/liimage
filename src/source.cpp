@@ -186,16 +186,21 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
 
     auto buffered = Box<dyn<rstd::io::Read>>::try_make(rstd::move(reader));
     if (buffered.is_err()) return Err(Error::Allocation());
-    if (is_png) {
+    return open_codec_source(buffered.unwrap(), is_png ? Format::Png : Format::Jpeg, limits);
+}
+
+auto open_codec_source(Box<dyn<rstd::io::Read>> input, Format format, Limits limits)
+    -> ImageResult<Producer> {
+    if (format == Format::Png) {
         auto opened = lipng::StreamDecoder::open(
-            buffered.unwrap(),
+            rstd::move(input),
             { limits.max_input_bytes, limits.max_png_image_bytes, limits.max_png_chunks },
             limits.max_working_bytes);
         if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
         return make_producer<CodecSource<lipng::StreamDecoder>>(opened.unwrap(), limits);
     }
     auto opened = lijpeg::StreamDecoder::open(
-        buffered.unwrap(),
+        rstd::move(input),
         { limits.max_input_bytes, limits.max_jpeg_coefficient_bytes, limits.max_raster_bytes },
         limits.max_working_bytes);
     if (opened.is_err()) return Err(source_error(opened.unwrap_err()));

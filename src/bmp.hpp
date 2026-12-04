@@ -14,15 +14,15 @@ enum class BmpEncoding
 struct Channel {
     unsigned shift {}, maximum {};
 
-    auto sample(unsigned pixel) const noexcept -> byte {
+    auto sample(unsigned pixel) const noexcept -> u8 {
         const auto value  = (pixel >> shift) & maximum;
         const auto scaled = (rstd::uint64_t(value) * 255 + maximum / 2) / maximum;
-        return static_cast<byte>(scaled);
+        return u8(scaled);
     }
 };
 
 struct Color {
-    byte red {}, green {}, blue {};
+    u8 red {}, green {}, blue {};
 };
 
 struct Bitmap {
@@ -30,12 +30,12 @@ struct Bitmap {
     u64         pixel_offset, stride, file_end, payload_end;
     unsigned    bits {}, color_count {};
     bool        top_down {}, bgr {};
-    Channel     channels[4] {};
-    Color       colors[256] {};
+    array<Channel, 4> channels {};
+    array<Color, 256> colors {};
     BmpEncoding encoding = BmpEncoding::Dib;
 };
 
-auto little_endian(const byte* bytes, unsigned count) noexcept -> unsigned;
+auto little_endian(slice<u8> bytes, usize offset, unsigned count) noexcept -> unsigned;
 auto read_bmp_bytes(Box<dyn<rstd::io::Read>>& reader, mut_ref<u8[]> output) -> ImageResult<empty>;
 auto read_bitmap(Box<dyn<rstd::io::Read>>& reader, slice<u8> prefix, u64 limit, u64& position)
     -> ImageResult<Bitmap>;

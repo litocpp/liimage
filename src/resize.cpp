@@ -79,29 +79,30 @@ auto quantize(double value, unsigned maximum) noexcept -> unsigned {
 }
 
 template<size_t SampleBytes>
-auto sample(const byte* p) noexcept -> unsigned {
-    if constexpr (SampleBytes == 1) return unsigned(p[0]);
-    return (unsigned(p[0]) << 8) | unsigned(p[1]);
+auto sample(slice<u8> pixels, usize offset) noexcept -> unsigned {
+    if constexpr (SampleBytes == 1) return pixels[offset].to_primitive();
+    return (unsigned(pixels[offset].to_primitive()) << 8) |
+           unsigned(pixels[offset + usize(1)].to_primitive());
 }
 
 template<size_t SampleBytes>
-void store(byte* p, unsigned value) noexcept {
-    if constexpr (SampleBytes == 2) *p++ = byte(value >> 8);
-    *p = byte(value & 255);
+void store(mut_ref<u8[]> pixels, usize offset, unsigned value) noexcept {
+    if constexpr (SampleBytes == 2) pixels[offset++] = u8(value >> 8);
+    pixels[offset] = u8(value & 255);
 }
 struct ResampleRows {
-    licolor::PixelBuffer source_row;
-    Axis                 horizontal, vertical;
-    Window               output_x;
-    size_t               source_x, end_target;
-    size_t               channels, sample_bytes, row_samples, slots;
-    unsigned             maximum;
-    bool                 has_alpha;
-    usize                bytes {};
-    Vec<double>          horizontal_weights;
-    Vec<double>          rows;
-    double               totals[window_rows] {};
-    size_t               next_source, next_target;
+    licolor::PixelBuffer       source_row;
+    Axis                       horizontal, vertical;
+    Window                     output_x;
+    size_t                     source_x, end_target;
+    size_t                     channels, sample_bytes, row_samples, slots;
+    unsigned                   maximum;
+    bool                       has_alpha;
+    usize                      bytes {};
+    Vec<double>                horizontal_weights;
+    Vec<double>                rows;
+    array<double, window_rows> totals {};
+    size_t                     next_source, next_target;
 
     ResampleRows(licolor::PixelBuffer source_row,
                  Axis                 horizontal,
@@ -178,10 +179,8 @@ struct ResampleRows {
                     total += weight;
                     horizontal_weights.push(rstd::move(weight));
                 }
-                auto* coefficients = horizontal_weights.data();
-                for (auto j = begin.to_primitive(); j < horizontal_weights.len().to_primitive();
-                     ++j)
-                    coefficients[j] /= total;
+                for (auto j = begin; j < horizontal_weights.len(); ++j)
+                    horizontal_weights[j] /= total;
             }
         }
         bytes = limit - budget;
@@ -189,35 +188,40 @@ struct ResampleRows {
     }
 
     template<size_t SampleBytes>
-    void horizontal_filter(double* output) const noexcept {
-        const auto* pixels      = source_row.bytes().as_raw_ptr();
-        const auto* coefficient = horizontal_weights.data();
-        const auto  pixel_size  = SampleBytes * channels;
-        const auto  colors      = has_alpha ? channels - 1 : channels;
-        const auto  inverse_max = 1.0 / double(maximum);
+    void horizontal_filter(mut_ref<double[]> output) const noexcept {
+        const auto pixels      = source_row.bytes();
+        const auto coefficient = horizontal_weights.as_slice();
+        const auto pixel_size  = SampleBytes * channels;
+        const auto colors      = has_alpha ? channels - 1 : channels;
+        const auto inverse_max = 1.0 / double(maximum);
+        usize      weight_index {}, output_index {};
         for (auto x = output_x.first; x < output_x.end; ++x) {
-            const auto window = horizontal.taps(x);
-            double     sums[4] {};
+            const auto       window = horizontal.taps(x);
+            array<double, 4> sums {};
             for (auto i = window.first; i < window.end; ++i) {
-                const auto  weight = horizontal.source == horizontal.target ? 1.0 : *coefficient++;
-                const auto* pixel  = pixels + (i - source_x) * pixel_size;
-                double      color_weight = weight;
+                const auto weight =
+                    horizontal.source == horizontal.target ? 1.0 : coefficient[weight_index++];
+                const auto pixel        = (i - source_x) * pixel_size;
+                double     color_weight = weight;
                 if (has_alpha) {
-                    const auto alpha = sample<SampleBytes>(pixel + colors * SampleBytes);
-                    sums[colors] += alpha * weight;
+                    const auto alpha =
+                        sample<SampleBytes>(pixels, usize(pixel + colors * SampleBytes));
+                    sums[usize(colors)] += alpha * weight;
                     color_weight *= alpha * inverse_max;
                 }
                 for (size_t c = 0; c < colors; ++c)
-                    sums[c] += sample<SampleBytes>(pixel + c * SampleBytes) * color_weight;
+                    sums[usize(c)] +=
+                        sample<SampleBytes>(pixels, usize(pixel + c * SampleBytes)) * color_weight;
             }
-            for (size_t c = 0; c < channels; ++c) *output++ = sums[c];
+            for (size_t c = 0; c < channels; ++c) output[output_index++] = sums[usize(c)];
         }
     }
 
-    auto load_source(Region& input, double* row) -> ImageResult<empty> {
+    auto load_source(Region& input, size_t index) -> ImageResult<empty> {
         auto ready = input.prepare_to(
             { u32(source_x), u32(next_source), source_row.width(), u32(1) }, source_row.view_mut());
         if (ready.is_err()) return ready;
+        auto row = rows.deref_mut().subslice(usize(index * row_samples), usize(row_samples));
         if (sample_bytes == 1)
             horizontal_filter<1>(row);
         else
@@ -226,91 +230,98 @@ struct ResampleRows {
         return Ok(empty {});
     }
 
-    auto scratch() noexcept -> double* { return rows.data() + slots * row_samples; }
-
-    auto slot(size_t index) noexcept -> double* { return rows.data() + index * row_samples; }
-
-    auto shrink(Region& input, byte* output) -> ImageResult<empty> {
-        const auto window = vertical.taps(next_target);
-        auto*      row    = scratch();
+    auto shrink(Region& input, mut_ref<u8[]> output) -> ImageResult<empty> {
+        const auto window  = vertical.taps(next_target);
+        const auto scratch = slots * row_samples;
         while (next_source < window.end) {
             const auto y       = next_source;
             const auto targets = vertical.affected_targets(y);
-            auto       ready   = load_source(input, row);
+            auto       ready   = load_source(input, slots);
             if (ready.is_err()) return ready;
             // Each input row intersects at most seven consecutive output rows.
-            const auto end = rstd::min(targets.end, end_target);
+            const auto end     = rstd::min(targets.end, end_target);
+            auto       samples = rows.deref_mut();
             for (auto i = rstd::cmp::max(targets.first, next_target); i < end; ++i) {
                 const auto weight = vertical.weight(y, vertical.center(i));
                 const auto index  = i % slots;
-                auto*      sum    = slot(index);
-                totals[index] += weight;
-                for (size_t j = 0; j < row_samples; ++j) sum[j] += weight * row[j];
+                const auto sum    = index * row_samples;
+                totals[usize(index)] += weight;
+                for (size_t j = 0; j < row_samples; ++j)
+                    samples[usize(sum + j)] += weight * samples[usize(scratch + j)];
             }
         }
 
-        const auto index  = next_target % slots;
-        auto*      result = slot(index);
-        if (output) render(result, totals[index], output);
-        for (size_t i = 0; i < row_samples; ++i) result[i] = 0.0;
-        totals[index] = 0.0;
+        const auto index = next_target % slots;
+        auto result = rows.deref_mut().subslice(usize(index * row_samples), usize(row_samples));
+        if (! output.is_empty()) render(result.as_ref(), totals[usize(index)], output);
+        for (usize i {}; i < result.len(); ++i) result[i] = 0.0;
+        totals[usize(index)] = 0.0;
         return Ok(empty {});
     }
 
-    auto enlarge(Region& input, byte* output) -> ImageResult<empty> {
+    auto enlarge(Region& input, mut_ref<u8[]> output) -> ImageResult<empty> {
         const auto window = vertical.taps(next_target);
         while (next_source < window.end) {
-            auto ready = load_source(input, slot(next_source % slots));
+            auto ready = load_source(input, next_source % slots);
             if (ready.is_err()) return ready;
         }
 
-        if (! output) return Ok(empty {});
-        auto*      result = scratch();
-        const auto center = vertical.center(next_target);
-        double     total  = 0.0;
-        for (size_t i = 0; i < row_samples; ++i) result[i] = 0.0;
+        if (output.is_empty()) return Ok(empty {});
+        const auto result  = slots * row_samples;
+        const auto center  = vertical.center(next_target);
+        double     total   = 0.0;
+        auto       samples = rows.deref_mut();
+        for (size_t i = 0; i < row_samples; ++i) samples[usize(result + i)] = 0.0;
         for (auto y = window.first; y < window.end; ++y) {
-            const auto  weight = vertical.weight(y, center);
-            const auto* row    = slot(y % slots);
+            const auto weight = vertical.weight(y, center);
+            const auto row    = (y % slots) * row_samples;
             total += weight;
-            for (size_t j = 0; j < row_samples; ++j) result[j] += weight * row[j];
+            for (size_t j = 0; j < row_samples; ++j)
+                samples[usize(result + j)] += weight * samples[usize(row + j)];
         }
-        render(result, total, output);
+        render(samples.as_ref().subslice(usize(result), usize(row_samples)), total, output);
         return Ok(empty {});
     }
 
     template<size_t SampleBytes>
-    void render_samples(const double* row, double total, byte* output) const noexcept {
+    void render_samples(slice<double> row, double total, mut_ref<u8[]> output) const noexcept {
         const auto colors        = has_alpha ? channels - 1 : channels;
         const auto normalization = 1.0 / total;
+        size_t     sample_offset = 0;
+        size_t     output_offset = 0;
         for (auto x = output_x.first; x < output_x.end; ++x) {
             double color_scale = normalization;
             if (has_alpha) {
-                const auto alpha = quantize(row[colors] * normalization, maximum);
-                color_scale      = alpha == 0 ? 0.0 : double(maximum) / row[colors];
-                store<SampleBytes>(output + SampleBytes * colors, alpha);
+                const auto unnormalized = row[usize(sample_offset + colors)];
+                const auto alpha        = quantize(unnormalized * normalization, maximum);
+                color_scale             = alpha == 0 ? 0.0 : double(maximum) / unnormalized;
+                store<SampleBytes>(output, usize(output_offset + SampleBytes * colors), alpha);
             }
             for (size_t c = 0; c < colors; ++c)
-                store<SampleBytes>(output + SampleBytes * c,
-                                   quantize(row[c] * color_scale, maximum));
-            row += channels;
-            output += SampleBytes * channels;
+                store<SampleBytes>(output,
+                                   usize(output_offset + SampleBytes * c),
+                                   quantize(row[usize(sample_offset + c)] * color_scale, maximum));
+            sample_offset += channels;
+            output_offset += SampleBytes * channels;
         }
     }
 
-    void render(const double* row, double total, byte* output) const noexcept {
+    void render(slice<double> row, double total, mut_ref<u8[]> output) const noexcept {
         if (sample_bytes == 1)
             render_samples<1>(row, total, output);
         else
             render_samples<2>(row, total, output);
     }
 
-    auto read_row(Region& input, byte* output) -> ImageResult<empty> {
+    auto read_row(Region& input, mut_ref<u8[]> output) -> ImageResult<empty> {
         if (next_target == end_target) return Err(Error::InvalidState());
         if (vertical.source == vertical.target) {
-            auto ready = load_source(input, scratch());
+            auto ready = load_source(input, slots);
             if (ready.is_err()) return ready;
-            if (output) render(scratch(), 1.0, output);
+            if (! output.is_empty())
+                render(rows.as_slice().subslice(usize(slots * row_samples), usize(row_samples)),
+                       1.0,
+                       output);
         } else {
             auto ready =
                 vertical.target < vertical.source ? shrink(input, output) : enlarge(input, output);
@@ -322,13 +333,13 @@ struct ResampleRows {
 
     auto prepare(Region& input, u32 y, licolor::PixelViewMut destination) -> ImageResult<empty> {
         while (next_target < y.to_primitive()) {
-            auto skipped = read_row(input, nullptr);
+            auto skipped = read_row(input, {});
             if (skipped.is_err()) return skipped;
         }
         for (u32 i {}; i < destination.height; ++i) {
             auto output = destination.row(i);
             if (output.is_err()) return Err(Error::InvalidPixels());
-            auto ready = read_row(input, output.unwrap().as_raw_ptr());
+            auto ready = read_row(input, output.unwrap());
             if (ready.is_err()) return ready;
         }
         return Ok(empty {});

@@ -9,7 +9,7 @@ namespace
 {
 struct CountingInput {
     slice<u8> bytes;
-    usize*    position;
+    usize&    position;
 };
 } // namespace
 
@@ -19,7 +19,7 @@ template<>
 struct Impl<io::Read, CountingInput> : DefaultInImpl<io::Read, CountingInput> {
     auto read(mut_ref<u8[]> output) -> io::Result<usize> {
         auto& input    = this->self();
-        auto& position = *input.position;
+        auto& position = input.position;
         auto  count    = rstd::min(output.len(), input.bytes.len() - position);
         for (usize i {}; i < count; ++i) output[i] = input.bytes[position + i];
         position += count;
@@ -60,7 +60,7 @@ TEST(WebpSource, ReaderDoesNotConsumeBytesAfterRiff) {
     source.extend_from_slice(encoded);
     source.extend_from_slice("next image"_bytes);
     usize position {};
-    auto  opened = liimage::Image::open(CountingInput { source.as_slice(), &position });
+    auto  opened = liimage::Image::open(CountingInput { source.as_slice(), position });
     ASSERT_TRUE(opened.is_ok());
     EXPECT_LT(position, encoded.len());
     auto decoded = opened.unwrap().materialize();
@@ -93,7 +93,7 @@ TEST(WebpSource, ThumbnailsMatchMemoryInput) {
     auto pixels =
         licolor::PixelBuffer::make(u32(3), u32(2), licolor::PixelFormat::Rgba8, rgba.len())
             .unwrap();
-    rstd::mem::memcpy(pixels.bytes_mut().as_raw_ptr(), rgba.as_raw_ptr(), rgba.len());
+    rstd::slice_::copy_from_slice(pixels.view_mut().bytes, rgba);
     auto memory   = liimage::Image::from_pixels(rstd::move(pixels)).unwrap();
     auto expected = rstd::move(memory).thumbnail(u32(2), u32(2)).unwrap().materialize().unwrap();
 

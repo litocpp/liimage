@@ -11,7 +11,7 @@ namespace
 {
 struct ShortReader {
     slice<u8> bytes;
-    usize*    position;
+    usize&    position;
     usize     fragment;
 };
 
@@ -28,10 +28,10 @@ template<>
 struct Impl<io::Read, ShortReader> : DefaultInImpl<io::Read, ShortReader> {
     auto read(mut_ref<u8[]> output) -> io::Result<usize> {
         auto& input = this->self();
-        auto  count = rstd::min(output.len(), input.bytes.len() - *input.position);
+        auto  count = rstd::min(output.len(), input.bytes.len() - input.position);
         count       = rstd::min(count, input.fragment);
-        for (usize i {}; i < count; ++i) output[i] = input.bytes[*input.position + i];
-        *input.position += count;
+        for (usize i {}; i < count; ++i) output[i] = input.bytes[input.position + i];
+        input.position += count;
         return Ok(count);
     }
 };
@@ -44,7 +44,7 @@ struct Impl<io::Write, ShortWriter> : ImplBase<ShortWriter> {
         auto&      output = this->self().bytes;
         if (output.try_reserve(count).is_err())
             return Err(io::Error::from_kind({ io::ErrorKind::OutOfMemory }));
-        output.extend_from_slice(slice<u8>::from_raw_parts(input.as_raw_ptr(), count));
+        output.extend_from_slice(input.subslice(usize(), count));
         return Ok(count);
     }
     auto flush() -> io::Result<empty> {
@@ -110,7 +110,7 @@ TEST(ImageRegions, ThumbnailUsesReducedJpegBandsWithinWorkingLimit) {
             .unwrap();
     usize position {};
     auto  opened =
-        liimage::Image::open(ShortReader { bytes.as_slice(), &position, usize(1) }, limits);
+        liimage::Image::open(ShortReader { bytes.as_slice(), position, usize(1) }, limits);
     ASSERT_TRUE(opened.is_ok());
     auto thumb = opened.unwrap().thumbnail(rect.width, rect.height);
     ASSERT_TRUE(thumb.is_ok());
@@ -142,7 +142,7 @@ TEST(ImageRegions, ShortStreamCropsTallPngWithRowBuffers) {
     limits.max_working_bytes          = usize(1024);
     limits.allow_full_decode_fallback = false;
     auto opened =
-        liimage::Image::open(ShortReader { bytes.as_slice(), &position, usize(1) }, limits);
+        liimage::Image::open(ShortReader { bytes.as_slice(), position, usize(1) }, limits);
     ASSERT_TRUE(opened.is_ok());
     EXPECT_LT(position, bytes.len());
     auto image = opened.unwrap();
@@ -196,7 +196,8 @@ TEST(ImageRegions, MatchesIndexedAndSixteenBitPixels) {
     };
     sixteen.pixels.extend_from_slice("\x12\x34\xff\xff\xa0\x01\x00\x20\xab\x19\x00\x00"
                                      "\x8f\x23\xff\x08\x00\x07\x91\x11\xee\x99\x01\x00"_bytes);
-    for (const auto* input : { &indexed, &sixteen }) {
+    for (const auto input :
+         { ref<lipng::Image>::from_ref(indexed), ref<lipng::Image>::from_ref(sixteen) }) {
         auto compressed = lipng::encode(*input, { .idat_chunk_bytes = u32(1) });
         ASSERT_TRUE(compressed.is_ok());
         auto bytes  = compressed.unwrap();
@@ -273,7 +274,7 @@ TEST(ImageRegions, RandomAccessUsesPreparedProgressiveJpegAndAdam7Decoders) {
     ASSERT_TRUE(compressed.is_ok());
     auto  bytes = compressed.unwrap();
     usize position {};
-    auto  opened = liimage::Image::open(ShortReader { bytes.as_slice(), &position, usize(2) });
+    auto  opened = liimage::Image::open(ShortReader { bytes.as_slice(), position, usize(2) });
     ASSERT_TRUE(opened.is_ok());
     auto interlaced = opened.unwrap();
     EXPECT_LT(position, bytes.len());
@@ -300,8 +301,7 @@ TEST(ImageRegions, BaselineJpegCropsShortReadStripsWithoutMaterializing) {
     limits.allow_full_decode_fallback = false;
     limits.max_raster_bytes           = usize(1);
     limits.max_jpeg_coefficient_bytes = usize(256);
-    auto opened =
-        liimage::Image::open(ShortReader { jpeg.as_slice(), &position, usize(1) }, limits);
+    auto opened = liimage::Image::open(ShortReader { jpeg.as_slice(), position, usize(1) }, limits);
     ASSERT_TRUE(opened.is_ok());
     EXPECT_LT(position, jpeg.len());
     auto image = opened.unwrap();
@@ -349,12 +349,9 @@ TEST(ImageRegions, ValidatesRequestsAndWritesPaddedViews) {
     ASSERT_TRUE(region.prepare_to({ u32(), u32(2), u32(4), u32(2) }, view).is_ok());
     const auto stored = storage.as_slice();
     const auto source = input.pixels.as_slice();
-    EXPECT_EQ(slice<u8>::from_raw_parts(stored.as_raw_ptr(), usize(16)),
-              slice<u8>::from_raw_parts(source.as_raw_ptr() + 32, usize(16)));
-    EXPECT_EQ(slice<u8>::from_raw_parts(stored.as_raw_ptr() + 20, usize(16)),
-              slice<u8>::from_raw_parts(source.as_raw_ptr() + 48, usize(16)));
-    EXPECT_EQ(slice<u8>::from_raw_parts(stored.as_raw_ptr() + 16, usize(4)),
-              "\x00\x00\x00\x00"_bytes);
+    EXPECT_EQ(stored.subslice(usize(), usize(16)), source.subslice(usize(32), usize(16)));
+    EXPECT_EQ(stored.subslice(usize(20), usize(16)), source.subslice(usize(48), usize(16)));
+    EXPECT_EQ(stored.subslice(usize(16), usize(4)), "\x00\x00\x00\x00"_bytes);
     ASSERT_TRUE(region.prepare_to({ u32(), u32(1), u32(4), u32(2) }, view).is_ok());
     ASSERT_TRUE(region.prepare_to({ u32(), u32(22), u32(4), u32(2) }, view).is_ok());
     auto backwards = region.prepare_to({ u32(), u32(1), u32(4), u32(2) }, view);

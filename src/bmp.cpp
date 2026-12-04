@@ -176,7 +176,7 @@ class BmpProducer : public ProducerDefaults {
                                u64(x.to_primitive() / group_pixels) * u64(group_bytes);
         unsigned   skip      = x.to_primitive() % group_pixels;
         size_t     remaining = width.to_primitive();
-        auto*      output    = destination.as_raw_ptr();
+        usize      written {};
         const auto has_alpha = bitmap_.info.pixel_format == licolor::PixelFormat::Rgba8;
         array<u8, 1024> scratch {};
         while (remaining != 0) {
@@ -185,27 +185,27 @@ class BmpProducer : public ProducerDefaults {
             const auto bytes = usize(groups * group_bytes);
             auto       read  = read_at(offset, scratch.as_mut_slice().subslice(usize(), bytes));
             if (read.is_err()) return read;
-            const auto* source = scratch.as_slice().as_raw_ptr();
-            const auto  pixels = rstd::min(remaining, groups * group_pixels - skip);
+            const auto source = scratch.as_slice().subslice(usize(), bytes);
+            const auto pixels = rstd::min(remaining, groups * group_pixels - skip);
             for (size_t i = skip; i < pixels + skip; ++i) {
                 if (bitmap_.color_count != 0) {
-                    const auto packed = unsigned(source[i / group_pixels]);
+                    const auto packed = unsigned(source[usize(i / group_pixels)].to_primitive());
                     const auto index =
                         (packed >> (8 - bits * (i % group_pixels + 1))) & ((1u << bits) - 1);
                     if (index >= bitmap_.color_count) return Err(Error::InvalidBmp());
-                    const auto color = bitmap_.colors[index];
-                    *output++        = color.red;
-                    *output++        = color.green;
-                    *output++        = color.blue;
+                    const auto color       = bitmap_.colors[usize(index)];
+                    destination[written++] = color.red;
+                    destination[written++] = color.green;
+                    destination[written++] = color.blue;
                 } else if (bitmap_.bgr) {
-                    const auto* pixel = source + i * group_bytes;
-                    *output++         = pixel[2];
-                    *output++         = pixel[1];
-                    *output++         = pixel[0];
+                    const auto at          = usize(i * group_bytes);
+                    destination[written++] = source[at + usize(2)];
+                    destination[written++] = source[at + usize(1)];
+                    destination[written++] = source[at];
                 } else {
-                    const auto pixel = little_endian(source + i * group_bytes, group_bytes);
+                    const auto pixel = little_endian(source, usize(i * group_bytes), group_bytes);
                     for (unsigned c = 0; c < (has_alpha ? 4u : 3u); ++c)
-                        *output++ = bitmap_.channels[c].sample(pixel);
+                        destination[written++] = bitmap_.channels[usize(c)].sample(pixel);
                 }
             }
             skip = 0;

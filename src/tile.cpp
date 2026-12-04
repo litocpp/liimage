@@ -148,26 +148,11 @@ struct TileCache::State {
     }
 };
 
-TileCache::TileCache(TileCache&& other) noexcept: state_(rstd::exchange(other.state_, nullptr)) {
+TileCache::TileCache(Box<State> state) noexcept: state_(rstd::move(state)) {
 }
-
-auto TileCache::operator=(TileCache&& other) noexcept -> TileCache& {
-    if (this != &other) {
-        destroy();
-        state_ = rstd::exchange(other.state_, nullptr);
-    }
-    return *this;
-}
-
-void TileCache::destroy() noexcept {
-    if (state_) {
-        auto storage = Box<State>::from_raw(rstd::mut_ptr<State>::from_raw_parts(state_));
-    }
-}
-
-TileCache::~TileCache() {
-    destroy();
-}
+TileCache::TileCache(TileCache&& other) noexcept                    = default;
+auto TileCache::operator=(TileCache&& other) noexcept -> TileCache& = default;
+TileCache::~TileCache()                                             = default;
 
 auto TileCache::make(Region input, TileOptions options, usize max_working_bytes)
     -> ImageResult<TileCache> {
@@ -190,7 +175,7 @@ auto TileCache::make(Region input, TileOptions options, usize max_working_bytes)
     auto state = Box<State>::try_make(
         rstd::move(input), options, windowed, width, height, *pixels, capacity);
     if (state.is_err()) return Err(Error::Allocation());
-    return Ok(TileCache(rstd::move(state.unwrap()).into_raw().as_raw_ptr()));
+    return Ok(TileCache(state.unwrap()));
 }
 
 auto TileCache::make_line_window(Region input, usize max_working_bytes) -> ImageResult<TileCache> {

@@ -15,6 +15,7 @@ name = "liimage-tests"
 sources = ["tests/main.cpp", "tests/regions.cpp", "tests/resize.cpp", "tests/tiles.cpp", "tests/bmp.cpp", "tests/bmp_runs.cpp", "tests/bmp_writer.cpp", "tests/webp.cpp"]
 
 [profile.base]
+safety = true
 exceptions = false
 rtti = false
 

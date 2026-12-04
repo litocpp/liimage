@@ -10,7 +10,7 @@ namespace
 {
 struct ByteReader {
     slice<u8> bytes;
-    usize*    position;
+    usize&    position;
 };
 } // namespace
 
@@ -20,8 +20,8 @@ template<>
 struct Impl<io::Read, ByteReader> : DefaultInImpl<io::Read, ByteReader> {
     auto read(mut_ref<u8[]> output) -> io::Result<usize> {
         auto& input = this->self();
-        if (output.is_empty() || *input.position == input.bytes.len()) return Ok(usize());
-        output[usize()] = input.bytes[(*input.position)++];
+        if (output.is_empty() || input.position == input.bytes.len()) return Ok(usize());
+        output[usize()] = input.bytes[input.position++];
         return Ok(usize(1));
     }
 };
@@ -33,8 +33,8 @@ constexpr auto gray = licolor::PixelFormat::Gray8;
 
 auto gray_pixels(u32 width, u32 height) -> licolor::PixelBuffer {
     auto pixels = licolor::PixelBuffer::make(width, height, gray, usize::MAX).unwrap();
-    for (usize i {}; i < pixels.bytes().len(); ++i)
-        pixels.bytes_mut()[i] = u8(i.to_primitive() % 251 + 1);
+    auto bytes  = pixels.view_mut().bytes;
+    for (usize i {}; i < bytes.len(); ++i) bytes[i] = u8(i.to_primitive() % 251 + 1);
     return pixels;
 }
 
@@ -122,7 +122,7 @@ TEST(ImageTiles, WindowedPngReusesRowsAndRecoversAfterEviction) {
     limits.max_raster_bytes           = usize();
     limits.max_working_bytes          = usize(1024);
     limits.allow_full_decode_fallback = false;
-    auto opened = liimage::Image::open(ByteReader { bytes.as_slice(), &position }, limits);
+    auto opened = liimage::Image::open(ByteReader { bytes.as_slice(), position }, limits);
     ASSERT_TRUE(opened.is_ok());
     const auto header_end = position;
     auto       tiled      = opened.unwrap().tile_cache({ .width = u32(3), .height = u32(2) });
@@ -224,7 +224,7 @@ TEST(ImageTiles, JpegRectanglesCrossMcuAndTileBoundaries) {
     EXPECT_TRUE(region.finish().is_ok());
 
     usize position {};
-    auto  streamed = liimage::Image::open(ByteReader { jpeg.as_slice(), &position }, limits);
+    auto  streamed = liimage::Image::open(ByteReader { jpeg.as_slice(), position }, limits);
     ASSERT_TRUE(streamed.is_ok());
     const auto header = position;
     auto       window = streamed.unwrap().region().unwrap();

@@ -10,8 +10,8 @@ namespace
 {
 struct PositionedInput {
     slice<u8> bytes;
-    usize*    read;
-    u64*      first;
+    usize&    read;
+    u64&      first;
 };
 struct ShortInput {
     slice<u8> bytes;
@@ -25,13 +25,13 @@ template<>
 struct Impl<io::ReadAt, PositionedInput> : DefaultInImpl<io::ReadAt, PositionedInput> {
     auto read_buf_at(io::BorrowedCursor out, u64 offset) const -> io::Result<empty> {
         const auto& input = this->self();
-        if (*input.read == usize()) *input.first = offset;
+        if (input.read == usize()) input.first = offset;
         if (offset >= u64(input.bytes.len().to_primitive())) return Ok(empty {});
         const auto start = usize(offset.to_primitive());
         const auto count =
             rstd::min(input.bytes.len() - start, rstd::min(out.capacity(), usize(3)));
         out.append(input.bytes.subslice(start, count));
-        *input.read += count;
+        input.read += count;
         return Ok(empty {});
     }
 };
@@ -98,7 +98,7 @@ TEST(Bmp, ReadRangeReadsOnlyRequestedPixels) {
     input.extend_from_slice("end"_bytes);
     usize read {};
     u64   first {};
-    auto  source = io::SharedReadAt::make(PositionedInput { input.as_slice(), &read, &first });
+    auto  source = io::SharedReadAt::make(PositionedInput { input.as_slice(), read, first });
     auto  range =
         io::ReadRange::make(rstd::move(source), u64(5), u64(bytes.len().to_primitive())).unwrap();
     liimage::Limits limits;

@@ -9,35 +9,31 @@ namespace
 namespace io      = rstd::io;
 using PixelFormat = licolor::PixelFormat;
 
-void put_le(byte* dest, rstd::uint32_t value, unsigned length) noexcept {
-    for (unsigned i = 0; i < length; ++i) dest[i] = byte((value >> (i * 8)) & 255);
+void put_le(mut_ref<u8[]> dest, usize offset, rstd::uint32_t value, unsigned length) noexcept {
+    for (unsigned i = 0; i < length; ++i) dest[offset + usize(i)] = u8((value >> (i * 8)) & 255);
 }
 
 void pack_bmp_row(licolor::PixelBuffer& row, PixelFormat source) noexcept {
     if (source == PixelFormat::Gray8) return;
-    auto* pixels = row.bytes_mut().as_raw_ptr();
+    const auto width  = usize(row.width().to_primitive());
+    auto       pixels = row.view_mut().bytes;
     if (source == PixelFormat::GrayAlpha8) {
         // Expand from the last pixel so the packed row can reuse the input storage.
-        for (usize x(row.width().to_primitive()); x != usize();) {
+        for (auto x = width; x != usize();) {
             --x;
-            const auto index = x.to_primitive();
-            const auto gray  = pixels[index * 2];
-            const auto alpha = pixels[index * 2 + 1];
-            auto*      out   = pixels + index * 4;
-            out[0]           = gray;
-            out[1]           = gray;
-            out[2]           = gray;
-            out[3]           = alpha;
+            const auto gray        = pixels[x * usize(2)].get();
+            const auto alpha       = pixels[x * usize(2) + usize(1)].get();
+            const auto out         = x * usize(4);
+            pixels[out]            = gray;
+            pixels[out + usize(1)] = gray;
+            pixels[out + usize(2)] = gray;
+            pixels[out + usize(3)] = alpha;
         }
         return;
     }
-    const auto channels = licolor::pixel_bytes(source).to_primitive();
-    for (size_t x = 0; x < row.width().to_primitive(); ++x) {
-        auto*      p   = pixels + x * channels;
-        const auto red = p[0];
-        p[0]           = p[2];
-        p[2]           = red;
-    }
+    const auto channels = licolor::pixel_bytes(source);
+    for (usize x {}; x < width; ++x)
+        rstd::slice_::swap(pixels, x * channels, x * channels + usize(2));
 }
 } // namespace
 
@@ -83,36 +79,36 @@ auto write_bmp_pixels(Region                        region,
     };
 
     array<u8, 122> header {};
-    auto*          h = header.as_mut_slice().as_raw_ptr();
-    h[0]             = byte('B');
-    h[1]             = byte('M');
-    put_le(h + 2, static_cast<rstd::uint32_t>(file_size.to_primitive()), 4);
-    put_le(h + 10, pixel_offset, 4);
-    put_le(h + 14, dib_size, 4);
-    put_le(h + 18, info.width.to_primitive(), 4);
-    put_le(h + 22, rstd::uint32_t(0) - info.height.to_primitive(), 4);
-    put_le(h + 26, 1, 2);
-    put_le(h + 28, static_cast<rstd::uint32_t>(channels.to_primitive() * 8), 2);
-    put_le(h + 30, alpha ? 3 : 0, 4);
-    put_le(h + 34, static_cast<rstd::uint32_t>(payload_bytes.to_primitive()), 4);
-    if (gray) put_le(h + 46, 256, 4);
+    auto           h = header.as_mut_slice();
+    h[usize(0)]      = u8('B');
+    h[usize(1)]      = u8('M');
+    put_le(h, usize(2), static_cast<rstd::uint32_t>(file_size.to_primitive()), 4);
+    put_le(h, usize(10), pixel_offset, 4);
+    put_le(h, usize(14), dib_size, 4);
+    put_le(h, usize(18), info.width.to_primitive(), 4);
+    put_le(h, usize(22), rstd::uint32_t(0) - info.height.to_primitive(), 4);
+    put_le(h, usize(26), 1, 2);
+    put_le(h, usize(28), static_cast<rstd::uint32_t>(channels.to_primitive() * 8), 2);
+    put_le(h, usize(30), alpha ? 3 : 0, 4);
+    put_le(h, usize(34), static_cast<rstd::uint32_t>(payload_bytes.to_primitive()), 4);
+    if (gray) put_le(h, usize(46), 256, 4);
     if (alpha) {
-        put_le(h + 54, 0x00ff0000, 4);
-        put_le(h + 58, 0x0000ff00, 4);
-        put_le(h + 62, 0x000000ff, 4);
-        put_le(h + 66, 0xff000000, 4);
-        put_le(h + 70, 0x73524742, 4); // LCS_sRGB
+        put_le(h, usize(54), 0x00ff0000, 4);
+        put_le(h, usize(58), 0x0000ff00, 4);
+        put_le(h, usize(62), 0x000000ff, 4);
+        put_le(h, usize(66), 0xff000000, 4);
+        put_le(h, usize(70), 0x73524742, 4); // LCS_sRGB
     }
     auto head = send(header.as_slice().subslice(usize(), usize(header_size)));
     if (head.is_err()) return head;
     if (gray) {
         array<u8, 1024> palette {};
-        auto*           entries = palette.as_mut_slice().as_raw_ptr();
+        auto            entries = palette.as_mut_slice();
         for (unsigned i = 0; i < 256; ++i) {
-            auto* entry = entries + i * 4;
-            entry[0]    = byte(i);
-            entry[1]    = byte(i);
-            entry[2]    = byte(i);
+            const auto at          = usize(i * 4);
+            entries[at]            = u8(i);
+            entries[at + usize(1)] = u8(i);
+            entries[at + usize(2)] = u8(i);
         }
         auto table = send(palette.as_slice());
         if (table.is_err()) return table;

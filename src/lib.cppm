@@ -84,8 +84,8 @@ struct Limits {
 };
 
 class Region {
-    RegionState* state_;
-    explicit Region(RegionState* state) noexcept: state_(state) {}
+    Option<Box<RegionState>> state_;
+    explicit Region(Box<RegionState> state) noexcept;
     friend struct PipelineAccess;
 
 public:
@@ -110,8 +110,8 @@ public:
 };
 
 class Image {
-    ImageState* state_;
-    explicit Image(ImageState* state) noexcept: state_(state) {}
+    Option<Box<ImageState>> state_;
+    explicit Image(Box<ImageState> state) noexcept;
     friend struct PipelineAccess;
 
 public:

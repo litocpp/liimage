@@ -14,7 +14,7 @@ auto pixel_image(u32                  width,
                  slice<u8>            bytes,
                  liimage::Limits      limits = {}) -> liimage::Image {
     auto pixels = licolor::PixelBuffer::make(width, height, format, bytes.len()).unwrap();
-    rstd::mem::memcpy(pixels.bytes_mut().as_raw_ptr(), bytes.as_raw_ptr(), bytes.len());
+    rstd::slice_::copy_from_slice(pixels.view_mut().bytes, bytes);
     return liimage::Image::from_pixels(rstd::move(pixels), limits).unwrap();
 }
 
@@ -54,7 +54,7 @@ TEST(ImageResize, PreparesNarrowRectanglesWithoutFullWidthScratch) {
     auto pixels =
         licolor::PixelBuffer::make(u32(2048), u32(40), licolor::PixelFormat::Gray8, usize(81920))
             .unwrap();
-    auto bytes = pixels.bytes_mut();
+    auto bytes = pixels.view_mut().bytes;
     for (usize i {}; i < bytes.len(); ++i) {
         const auto n = i.to_primitive();
         bytes[i]     = u8((n * 17 + (n / 2048) * 23 + (n % 2048) / 7 * 19) % 251 + 1);

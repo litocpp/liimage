@@ -2,10 +2,9 @@ namespace liimage
 {
 class TileCache {
     struct State;
-    State* state_;
+    Box<State> state_;
 
-    explicit TileCache(State* state) noexcept: state_(state) {}
-    void destroy() noexcept;
+    explicit TileCache(Box<State> state) noexcept;
 
 public:
     TileCache(TileCache&& other) noexcept;

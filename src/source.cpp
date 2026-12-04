@@ -217,8 +217,8 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
 
     if (matches_bmp_signature(prefix)) {
         array<u8, 8> saved {};
-        rstd::mem::memcpy(saved.as_mut_slice().as_raw_ptr(), prefix.as_raw_ptr(), prefix.len());
-        const auto count = prefix.len();
+        const auto   count = prefix.len();
+        rstd::slice_::copy_from_slice(saved.as_mut_slice().subslice(usize(), count), prefix);
         return open_bmp(rstd::move(reader).into_inner(),
                         saved.as_slice().subslice(usize(), count),
                         rstd::move(range),
@@ -238,8 +238,7 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
         }
 
         array<u8, 12> saved {};
-        rstd::mem::memcpy(
-            saved.as_mut_slice().as_raw_ptr(), webp_prefix.as_raw_ptr(), webp_prefix_bytes);
+        rstd::slice_::copy_from_slice(saved.as_mut_slice(), webp_prefix);
         auto opened = liwebp::StreamDecoder::open_with_prefix(
             rstd::move(reader).into_inner(),
             saved.as_slice(),

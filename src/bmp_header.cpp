@@ -6,9 +6,10 @@ namespace liimage
 {
 namespace io = rstd::io;
 
-auto little_endian(const byte* bytes, unsigned count) noexcept -> unsigned {
+auto little_endian(slice<u8> bytes, usize offset, unsigned count) noexcept -> unsigned {
     unsigned value = 0;
-    for (unsigned i = 0; i < count; ++i) value |= unsigned(bytes[i]) << (i * 8);
+    for (unsigned i = 0; i < count; ++i)
+        value |= unsigned(bytes[offset + usize(i)].to_primitive()) << (i * 8);
     return value;
 }
 
@@ -106,9 +107,11 @@ auto read_palette(Bitmap&             bmp,
     const auto      size = usize(bmp.color_count * entry_size);
     auto            read = read_bmp_bytes(reader, table.as_mut_slice().subslice(usize(), size));
     if (read.is_err()) return read;
-    const auto* p = table.as_slice().as_raw_ptr();
-    for (unsigned i = 0; i < bmp.color_count; ++i, p += entry_size)
-        bmp.colors[i] = { p[2], p[1], p[0] };
+    const auto bytes = table.as_slice();
+    for (unsigned i = 0; i < bmp.color_count; ++i) {
+        const auto at        = usize(i * entry_size);
+        bmp.colors[usize(i)] = { bytes[at + usize(2)], bytes[at + usize(1)], bytes[at] };
+    }
     position += u64(size.to_primitive());
     return Ok(empty {});
 }
@@ -116,22 +119,22 @@ auto read_palette(Bitmap&             bmp,
 auto read_masks(Bitmap&             bmp,
                 Box<dyn<io::Read>>& reader,
                 u64&                position,
-                const byte*         data,
+                slice<u8>           data,
                 unsigned            dib_size,
                 unsigned            compression) -> ImageResult<empty> {
-    const auto bits = bmp.bits;
-    unsigned   values[4] { 0xff0000, 0x00ff00, 0x0000ff, 0 };
+    const auto         bits = bmp.bits;
+    array<unsigned, 4> values { 0xff0000u, 0x00ff00u, 0x0000ffu, 0u };
     if (bits == 16) {
-        values[0] = 0x7c00;
-        values[1] = 0x03e0;
-        values[2] = 0x001f;
+        values[usize(0)] = 0x7c00;
+        values[usize(1)] = 0x03e0;
+        values[usize(2)] = 0x001f;
     }
 
     const bool masked = compression == bi_bitfields || compression == bi_alphabitfields;
     if (masked) {
         array<u8, 16> external {};
         auto          count  = dib_size >= 56 ? 4u : 3u;
-        const byte*   fields = data + 54;
+        auto          fields = data.subslice(usize(54), usize(count * 4));
         if (dib_size == 40) {
             count           = compression == bi_alphabitfields ? 4 : 3;
             const auto size = usize(count * 4);
@@ -139,29 +142,31 @@ auto read_masks(Bitmap&             bmp,
                 return Err(Error::InvalidBmp());
             auto read = read_bmp_bytes(reader, external.as_mut_slice().subslice(usize(), size));
             if (read.is_err()) return read;
-            fields = external.as_slice().as_raw_ptr();
+            fields = external.as_slice();
             position += u64(size.to_primitive());
         }
-        for (unsigned i = 0; i < count; ++i) values[i] = little_endian(fields + 4 * i, 4);
-        if (compression == bi_alphabitfields && values[3] == 0) return Err(Error::InvalidBmp());
+        for (unsigned i = 0; i < count; ++i)
+            values[usize(i)] = little_endian(fields, usize(4 * i), 4);
+        if (compression == bi_alphabitfields && values[usize(3)] == 0)
+            return Err(Error::InvalidBmp());
     } else if (dib_size >= 108 && (bits == 16 || bits == 32)) {
-        values[3] = little_endian(data + 66, 4);
+        values[usize(3)] = little_endian(data, usize(66), 4);
     }
 
     unsigned used = 0;
     for (unsigned i = 0; i < 4; ++i) {
-        const auto mask = values[i];
+        const auto mask = values[usize(i)];
         if (i == 3 && mask == 0) break;
         if (mask == 0 || (used & mask) != 0 || (rstd::uint64_t(mask) >> bits) != 0)
             return Err(Error::InvalidBmp());
         const auto shift   = unsigned(__builtin_ctz(mask));
         const auto maximum = mask >> shift;
         if ((maximum & (maximum + 1)) != 0) return Err(Error::InvalidBmp());
-        bmp.channels[i] = { shift, maximum };
+        bmp.channels[usize(i)] = { shift, maximum };
         used |= mask;
     }
-    if (values[3] != 0) bmp.info.pixel_format = licolor::PixelFormat::Rgba8;
-    bmp.bgr = bits >= 24 && ! masked && values[3] == 0;
+    if (values[usize(3)] != 0) bmp.info.pixel_format = licolor::PixelFormat::Rgba8;
+    bmp.bgr = bits >= 24 && ! masked && values[usize(3)] == 0;
     return Ok(empty {});
 }
 } // namespace
@@ -170,42 +175,43 @@ auto read_bitmap(Box<dyn<io::Read>>& reader, slice<u8> prefix, u64 limit, u64& p
     -> ImageResult<Bitmap> {
     constexpr usize fixed_prefix(18);
     if (limit < u64(fixed_prefix.to_primitive())) return Err(Error::LimitExceeded());
+    if (prefix.len() > fixed_prefix) return Err(Error::InvalidBmp());
     array<u8, 138> bytes {};
-    rstd::mem::memcpy(bytes.as_mut_slice().as_raw_ptr(), prefix.as_raw_ptr(), prefix.len());
+    rstd::slice_::copy_from_slice(bytes.as_mut_slice().subslice(usize(), prefix.len()), prefix);
     auto read = read_bmp_bytes(
         reader, bytes.as_mut_slice().subslice(prefix.len(), fixed_prefix - prefix.len()));
     if (read.is_err()) return Err(read.unwrap_err());
-    const auto* data     = bytes.as_slice().as_raw_ptr();
-    const auto  dib_size = little_endian(data + 14, 4);
-    const auto  core     = dib_size == 12;
+    const auto dib_size = little_endian(bytes.as_slice(), usize(14), 4);
+    const auto core     = dib_size == 12;
     if (! core && ! windows_info_size(dib_size) && ! os2_info_size(dib_size))
         return Err(Error::UnsupportedBmp());
     const auto header_end = usize(14 + dib_size);
-    const auto data_start = u64(little_endian(data + 10, 4));
+    const auto data_start = u64(little_endian(bytes.as_slice(), usize(10), 4));
     if (data_start < u64(header_end.to_primitive())) return Err(Error::InvalidBmp());
     if (data_start > limit) return Err(Error::LimitExceeded());
     read = read_bmp_bytes(reader,
                           bytes.as_mut_slice().subslice(fixed_prefix, header_end - fixed_prefix));
     if (read.is_err()) return Err(read.unwrap_err());
-    position = u64(header_end.to_primitive());
+    position        = u64(header_end.to_primitive());
+    const auto data = bytes.as_slice();
 
     // Missing OS/2 Info fields are zero in the initialized header buffer.
-    const auto compression = core ? bi_rgb : little_endian(data + 30, 4);
-    const auto bits        = little_endian(data + (core ? 24 : 28), 2);
-    auto       declared    = u64(little_endian(data + 2, 4));
+    const auto compression = core ? bi_rgb : little_endian(data, usize(30), 4);
+    const auto bits        = little_endian(data, usize((core ? 24 : 28)), 2);
+    auto       declared    = u64(little_endian(data, usize(2), 4));
     const auto legacy_compression =
         (compression == os2_huffman1d && bits == 1) || (compression == os2_rle24 && bits == 24);
     const auto os2 = os2_info_size(dib_size) &&
                      (! windows_info_size(dib_size) || declared == position || legacy_compression);
     // OS/2 records the size of its file header structure in cbSize.
     if ((core || os2) && declared == position) declared = u64();
-    if (little_endian(data + (core ? 22 : 26), 2) != 1) return Err(Error::InvalidBmp());
-    if (os2 && ((dib_size >= 46 && little_endian(data + 58, 2) != 0) ||
-                (dib_size >= 60 && little_endian(data + 70, 4) != 0)))
+    if (little_endian(data, usize((core ? 22 : 26)), 2) != 1) return Err(Error::InvalidBmp());
+    if (os2 && ((dib_size >= 46 && little_endian(data, usize(58), 2) != 0) ||
+                (dib_size >= 60 && little_endian(data, usize(70), 4) != 0)))
         return Err(Error::UnsupportedBmp());
 
-    const auto raw_width     = little_endian(data + 18, core ? 2 : 4);
-    const auto raw_height    = little_endian(data + (core ? 20 : 22), core ? 2 : 4);
+    const auto raw_width     = little_endian(data, usize(18), core ? 2 : 4);
+    const auto raw_height    = little_endian(data, usize((core ? 20 : 22)), core ? 2 : 4);
     const auto width         = core || os2 ? rstd::int64_t(raw_width)
                                            : rstd::int64_t(static_cast<rstd::int32_t>(raw_width));
     const auto signed_height = core || os2 ? rstd::int64_t(raw_height)
@@ -222,12 +228,12 @@ auto read_bitmap(Box<dyn<io::Read>>& reader, slice<u8> prefix, u64 limit, u64& p
     bmp.info              = { u32(width), u32(height), licolor::PixelFormat::Rgb8, Format::Bmp };
     bmp.bits              = bits;
     bmp.pixel_offset      = data_start;
-    const auto image_size = core ? 0 : little_endian(data + 34, 4);
+    const auto image_size = core ? 0 : little_endian(data, usize(34), 4);
     auto       extent     = set_extent(bmp, declared, image_size, limit);
     if (extent.is_err()) return Err(extent.unwrap_err());
 
     if (bits != 0 && bits <= 8) {
-        const auto colors  = core ? 0 : little_endian(data + 46, 4);
+        const auto colors  = core ? 0 : little_endian(data, usize(46), 4);
         auto       palette = read_palette(bmp, reader, position, colors, core, os2);
         if (palette.is_err()) return Err(palette.unwrap_err());
     } else if (bmp.encoding == BmpEncoding::Dib) {

@@ -1,6 +1,7 @@
 module liimage;
 
 using namespace rstd::prelude;
+using namespace rstd::literals;
 
 namespace liimage
 {
@@ -15,30 +16,35 @@ auto read_packet(Reader& input, mut_ref<u8[]> output) -> ImageResult<empty> {
     return Ok(empty {});
 }
 
-auto store_color(byte* output, Color color) noexcept -> void {
-    output[0] = color.red;
-    output[1] = color.green;
-    output[2] = color.blue;
+void store_color(mut_ref<u8[]> output, usize offset, Color color) noexcept {
+    output[offset]            = color.red;
+    output[offset + usize(1)] = color.green;
+    output[offset + usize(2)] = color.blue;
 }
 
-auto draw_run(const Bitmap& bitmap, byte* output, const byte* packet, unsigned count, bool repeated)
-    -> ImageResult<empty> {
+auto draw_run(const Bitmap& bitmap,
+              mut_ref<u8[]> output,
+              slice<u8>     packet,
+              unsigned      count,
+              bool          repeated) -> ImageResult<empty> {
     for (unsigned i = 0; i < count; ++i) {
+        const auto out = usize(i) * usize(3);
         if (bitmap.encoding == BmpEncoding::Rle24) {
-            const auto* pixel = packet + (repeated ? 0 : i * 3);
-            store_color(output + i * 3, { pixel[2], pixel[1], pixel[0] });
+            const auto pixel = repeated ? usize() : out;
+            store_color(
+                output, out, { packet[pixel + usize(2)], packet[pixel + usize(1)], packet[pixel] });
             continue;
         }
 
         unsigned index;
         if (bitmap.encoding == BmpEncoding::Rle4) {
-            const auto packed = unsigned(packet[repeated ? 0 : i / 2]);
+            const auto packed = unsigned(packet[usize(repeated ? 0 : i / 2)].to_primitive());
             index             = (i % 2 == 0 ? packed >> 4 : packed & 15);
         } else {
-            index = unsigned(packet[repeated ? 0 : i]);
+            index = packet[usize(repeated ? 0 : i)].to_primitive();
         }
         if (index >= bitmap.color_count) return Err(Error::InvalidBmp());
-        store_color(output + i * 3, bitmap.colors[index]);
+        store_color(output, out, bitmap.colors[usize(index)]);
     }
     return Ok(empty {});
 }
@@ -57,9 +63,8 @@ auto decode_rle(const Bitmap&         bitmap,
     for (;;) {
         auto ready = read_packet(input, packet.as_mut_slice().subslice(usize(), usize(2)));
         if (ready.is_err()) return ready;
-        const auto* header = packet.as_slice().as_raw_ptr();
-        const auto  count  = unsigned(header[0]);
-        const auto  value  = unsigned(header[1]);
+        const auto count = unsigned(packet.as_slice()[usize(0)].to_primitive());
+        const auto value = unsigned(packet.as_slice()[usize(1)].to_primitive());
         if (count == 0 && value == 1) return Ok(empty {});
         if (y == height) return Err(Error::InvalidBmp());
 
@@ -71,8 +76,8 @@ auto decode_rle(const Bitmap&         bitmap,
         if (count == 0 && value == 2) {
             ready = read_packet(input, packet.as_mut_slice().subslice(usize(), usize(2)));
             if (ready.is_err()) return ready;
-            const auto dx = unsigned(header[0]);
-            const auto dy = unsigned(header[1]);
+            const auto dx = unsigned(packet.as_slice()[usize(0)].to_primitive());
+            const auto dy = unsigned(packet.as_slice()[usize(1)].to_primitive());
             if (dx > width - x || dy >= height - y) return Err(Error::InvalidBmp());
             x += dx;
             y += dy;
@@ -87,26 +92,30 @@ auto decode_rle(const Bitmap&         bitmap,
         }
         if (pixels > width - x) return Err(Error::InvalidBmp());
 
-        auto data = header;
+        usize packed;
         if (encoded) {
+            packed = usize(rgb ? 3 : 1);
             if (rgb) {
                 ready = read_packet(input, packet.as_mut_slice().subslice(usize(2), usize(2)));
                 if (ready.is_err()) return ready;
             }
-            ++data;
         } else {
-            const auto packed  = rgb                                    ? pixels * 3
-                                 : bitmap.encoding == BmpEncoding::Rle4 ? (pixels + 1) / 2
-                                                                        : pixels;
-            const auto aligned = packed + (packed % 2);
-            ready = read_packet(input, packet.as_mut_slice().subslice(usize(), usize(aligned)));
+            packed             = usize(rgb                                    ? pixels * 3
+                                       : bitmap.encoding == BmpEncoding::Rle4 ? (pixels + 1) / 2
+                                                                              : pixels);
+            const auto aligned = packed + packed % usize(2);
+            ready = read_packet(input, packet.as_mut_slice().subslice(usize(), aligned));
             if (ready.is_err()) return ready;
         }
 
         auto row = output.row(u32(bitmap.top_down ? y : height - 1 - y));
         if (row.is_err()) return Err(pixel_error(row.unwrap_err()));
-        ready = draw_run(
-            bitmap, row.unwrap().as_raw_ptr() + usize(x).to_primitive() * 3, data, pixels, encoded);
+        const auto data = packet.as_slice().subslice(usize(encoded ? 1 : 0), packed);
+        ready = draw_run(bitmap,
+                         row.unwrap().subslice(usize(x) * usize(3), usize(pixels) * usize(3)),
+                         data,
+                         pixels,
+                         encoded);
         if (ready.is_err()) return ready;
         x += pixels;
     }
@@ -134,7 +143,7 @@ auto decode_rle24(const Bitmap&         bitmap,
         auto row = output.row(y);
         if (row.is_err()) return Err(pixel_error(row.unwrap_err()));
         auto pixels = row.unwrap();
-        __builtin_memset(pixels.as_raw_ptr(), 0, pixels.len().to_primitive());
+        for (usize x {}; x < pixels.len(); ++x) pixels[x] = u8();
     }
     auto compatibility = io::Cursor(compressed.as_slice());
     return decode_rle(bitmap, compatibility, output);
@@ -144,108 +153,116 @@ struct FaxCode {
     unsigned bits {}, size {};
 };
 
-constexpr auto fax_code(const char* binary) noexcept -> FaxCode {
+constexpr auto fax_code(ref<str> binary) noexcept -> FaxCode {
     FaxCode code;
-    for (; *binary != '\0'; ++binary) {
-        code.bits = (code.bits << 1) | unsigned(*binary == '1');
+    for (auto digit : binary.as_bytes()) {
+        code.bits = (code.bits << 1) | unsigned(digit == u8('1'));
         ++code.size;
     }
     return code;
 }
 
 // ITU-T T.4 terminating and make-up code words, ordered by run length.
-constexpr FaxCode white_terminating[] {
-    fax_code("00110101"), fax_code("000111"),   fax_code("0111"),     fax_code("1000"),
-    fax_code("1011"),     fax_code("1100"),     fax_code("1110"),     fax_code("1111"),
-    fax_code("10011"),    fax_code("10100"),    fax_code("00111"),    fax_code("01000"),
-    fax_code("001000"),   fax_code("000011"),   fax_code("110100"),   fax_code("110101"),
-    fax_code("101010"),   fax_code("101011"),   fax_code("0100111"),  fax_code("0001100"),
-    fax_code("0001000"),  fax_code("0010111"),  fax_code("0000011"),  fax_code("0000100"),
-    fax_code("0101000"),  fax_code("0101011"),  fax_code("0010011"),  fax_code("0100100"),
-    fax_code("0011000"),  fax_code("00000010"), fax_code("00000011"), fax_code("00011010"),
-    fax_code("00011011"), fax_code("00010010"), fax_code("00010011"), fax_code("00010100"),
-    fax_code("00010101"), fax_code("00010110"), fax_code("00010111"), fax_code("00101000"),
-    fax_code("00101001"), fax_code("00101010"), fax_code("00101011"), fax_code("00101100"),
-    fax_code("00101101"), fax_code("00000100"), fax_code("00000101"), fax_code("00001010"),
-    fax_code("00001011"), fax_code("01010010"), fax_code("01010011"), fax_code("01010100"),
-    fax_code("01010101"), fax_code("00100100"), fax_code("00100101"), fax_code("01011000"),
-    fax_code("01011001"), fax_code("01011010"), fax_code("01011011"), fax_code("01001010"),
-    fax_code("01001011"), fax_code("00110010"), fax_code("00110011"), fax_code("00110100"),
+constexpr array<FaxCode, 64> white_terminating {
+    fax_code("00110101"_str), fax_code("000111"_str),   fax_code("0111"_str),
+    fax_code("1000"_str),     fax_code("1011"_str),     fax_code("1100"_str),
+    fax_code("1110"_str),     fax_code("1111"_str),     fax_code("10011"_str),
+    fax_code("10100"_str),    fax_code("00111"_str),    fax_code("01000"_str),
+    fax_code("001000"_str),   fax_code("000011"_str),   fax_code("110100"_str),
+    fax_code("110101"_str),   fax_code("101010"_str),   fax_code("101011"_str),
+    fax_code("0100111"_str),  fax_code("0001100"_str),  fax_code("0001000"_str),
+    fax_code("0010111"_str),  fax_code("0000011"_str),  fax_code("0000100"_str),
+    fax_code("0101000"_str),  fax_code("0101011"_str),  fax_code("0010011"_str),
+    fax_code("0100100"_str),  fax_code("0011000"_str),  fax_code("00000010"_str),
+    fax_code("00000011"_str), fax_code("00011010"_str), fax_code("00011011"_str),
+    fax_code("00010010"_str), fax_code("00010011"_str), fax_code("00010100"_str),
+    fax_code("00010101"_str), fax_code("00010110"_str), fax_code("00010111"_str),
+    fax_code("00101000"_str), fax_code("00101001"_str), fax_code("00101010"_str),
+    fax_code("00101011"_str), fax_code("00101100"_str), fax_code("00101101"_str),
+    fax_code("00000100"_str), fax_code("00000101"_str), fax_code("00001010"_str),
+    fax_code("00001011"_str), fax_code("01010010"_str), fax_code("01010011"_str),
+    fax_code("01010100"_str), fax_code("01010101"_str), fax_code("00100100"_str),
+    fax_code("00100101"_str), fax_code("01011000"_str), fax_code("01011001"_str),
+    fax_code("01011010"_str), fax_code("01011011"_str), fax_code("01001010"_str),
+    fax_code("01001011"_str), fax_code("00110010"_str), fax_code("00110011"_str),
+    fax_code("00110100"_str),
 };
 
-constexpr FaxCode black_terminating[] {
-    fax_code("0000110111"),   fax_code("010"),          fax_code("11"),
-    fax_code("10"),           fax_code("011"),          fax_code("0011"),
-    fax_code("0010"),         fax_code("00011"),        fax_code("000101"),
-    fax_code("000100"),       fax_code("0000100"),      fax_code("0000101"),
-    fax_code("0000111"),      fax_code("00000100"),     fax_code("00000111"),
-    fax_code("000011000"),    fax_code("0000010111"),   fax_code("0000011000"),
-    fax_code("0000001000"),   fax_code("00001100111"),  fax_code("00001101000"),
-    fax_code("00001101100"),  fax_code("00000110111"),  fax_code("00000101000"),
-    fax_code("00000010111"),  fax_code("00000011000"),  fax_code("000011001010"),
-    fax_code("000011001011"), fax_code("000011001100"), fax_code("000011001101"),
-    fax_code("000001101000"), fax_code("000001101001"), fax_code("000001101010"),
-    fax_code("000001101011"), fax_code("000011010010"), fax_code("000011010011"),
-    fax_code("000011010100"), fax_code("000011010101"), fax_code("000011010110"),
-    fax_code("000011010111"), fax_code("000001101100"), fax_code("000001101101"),
-    fax_code("000011011010"), fax_code("000011011011"), fax_code("000001010100"),
-    fax_code("000001010101"), fax_code("000001010110"), fax_code("000001010111"),
-    fax_code("000001100100"), fax_code("000001100101"), fax_code("000001010010"),
-    fax_code("000001010011"), fax_code("000000100100"), fax_code("000000110111"),
-    fax_code("000000111000"), fax_code("000000100111"), fax_code("000000101000"),
-    fax_code("000001011000"), fax_code("000001011001"), fax_code("000000101011"),
-    fax_code("000000101100"), fax_code("000001011010"), fax_code("000001100110"),
-    fax_code("000001100111"),
+constexpr array<FaxCode, 64> black_terminating {
+    fax_code("0000110111"_str),   fax_code("010"_str),          fax_code("11"_str),
+    fax_code("10"_str),           fax_code("011"_str),          fax_code("0011"_str),
+    fax_code("0010"_str),         fax_code("00011"_str),        fax_code("000101"_str),
+    fax_code("000100"_str),       fax_code("0000100"_str),      fax_code("0000101"_str),
+    fax_code("0000111"_str),      fax_code("00000100"_str),     fax_code("00000111"_str),
+    fax_code("000011000"_str),    fax_code("0000010111"_str),   fax_code("0000011000"_str),
+    fax_code("0000001000"_str),   fax_code("00001100111"_str),  fax_code("00001101000"_str),
+    fax_code("00001101100"_str),  fax_code("00000110111"_str),  fax_code("00000101000"_str),
+    fax_code("00000010111"_str),  fax_code("00000011000"_str),  fax_code("000011001010"_str),
+    fax_code("000011001011"_str), fax_code("000011001100"_str), fax_code("000011001101"_str),
+    fax_code("000001101000"_str), fax_code("000001101001"_str), fax_code("000001101010"_str),
+    fax_code("000001101011"_str), fax_code("000011010010"_str), fax_code("000011010011"_str),
+    fax_code("000011010100"_str), fax_code("000011010101"_str), fax_code("000011010110"_str),
+    fax_code("000011010111"_str), fax_code("000001101100"_str), fax_code("000001101101"_str),
+    fax_code("000011011010"_str), fax_code("000011011011"_str), fax_code("000001010100"_str),
+    fax_code("000001010101"_str), fax_code("000001010110"_str), fax_code("000001010111"_str),
+    fax_code("000001100100"_str), fax_code("000001100101"_str), fax_code("000001010010"_str),
+    fax_code("000001010011"_str), fax_code("000000100100"_str), fax_code("000000110111"_str),
+    fax_code("000000111000"_str), fax_code("000000100111"_str), fax_code("000000101000"_str),
+    fax_code("000001011000"_str), fax_code("000001011001"_str), fax_code("000000101011"_str),
+    fax_code("000000101100"_str), fax_code("000001011010"_str), fax_code("000001100110"_str),
+    fax_code("000001100111"_str),
 };
 
-constexpr FaxCode white_makeup[] {
-    fax_code("11011"),     fax_code("10010"),     fax_code("010111"),    fax_code("0110111"),
-    fax_code("00110110"),  fax_code("00110111"),  fax_code("01100100"),  fax_code("01100101"),
-    fax_code("01101000"),  fax_code("01100111"),  fax_code("011001100"), fax_code("011001101"),
-    fax_code("011010010"), fax_code("011010011"), fax_code("011010100"), fax_code("011010101"),
-    fax_code("011010110"), fax_code("011010111"), fax_code("011011000"), fax_code("011011001"),
-    fax_code("011011010"), fax_code("011011011"), fax_code("010011000"), fax_code("010011001"),
-    fax_code("010011010"), fax_code("011000"),    fax_code("010011011"),
+constexpr array<FaxCode, 27> white_makeup {
+    fax_code("11011"_str),     fax_code("10010"_str),     fax_code("010111"_str),
+    fax_code("0110111"_str),   fax_code("00110110"_str),  fax_code("00110111"_str),
+    fax_code("01100100"_str),  fax_code("01100101"_str),  fax_code("01101000"_str),
+    fax_code("01100111"_str),  fax_code("011001100"_str), fax_code("011001101"_str),
+    fax_code("011010010"_str), fax_code("011010011"_str), fax_code("011010100"_str),
+    fax_code("011010101"_str), fax_code("011010110"_str), fax_code("011010111"_str),
+    fax_code("011011000"_str), fax_code("011011001"_str), fax_code("011011010"_str),
+    fax_code("011011011"_str), fax_code("010011000"_str), fax_code("010011001"_str),
+    fax_code("010011010"_str), fax_code("011000"_str),    fax_code("010011011"_str),
 };
 
-constexpr FaxCode black_makeup[] {
-    fax_code("0000001111"),    fax_code("000011001000"),  fax_code("000011001001"),
-    fax_code("000001011011"),  fax_code("000000110011"),  fax_code("000000110100"),
-    fax_code("000000110101"),  fax_code("0000001101100"), fax_code("0000001101101"),
-    fax_code("0000001001010"), fax_code("0000001001011"), fax_code("0000001001100"),
-    fax_code("0000001001101"), fax_code("0000001110010"), fax_code("0000001110011"),
-    fax_code("0000001110100"), fax_code("0000001110101"), fax_code("0000001110110"),
-    fax_code("0000001110111"), fax_code("0000001010010"), fax_code("0000001010011"),
-    fax_code("0000001010100"), fax_code("0000001010101"), fax_code("0000001011010"),
-    fax_code("0000001011011"), fax_code("0000001100100"), fax_code("0000001100101"),
+constexpr array<FaxCode, 27> black_makeup {
+    fax_code("0000001111"_str),    fax_code("000011001000"_str),  fax_code("000011001001"_str),
+    fax_code("000001011011"_str),  fax_code("000000110011"_str),  fax_code("000000110100"_str),
+    fax_code("000000110101"_str),  fax_code("0000001101100"_str), fax_code("0000001101101"_str),
+    fax_code("0000001001010"_str), fax_code("0000001001011"_str), fax_code("0000001001100"_str),
+    fax_code("0000001001101"_str), fax_code("0000001110010"_str), fax_code("0000001110011"_str),
+    fax_code("0000001110100"_str), fax_code("0000001110101"_str), fax_code("0000001110110"_str),
+    fax_code("0000001110111"_str), fax_code("0000001010010"_str), fax_code("0000001010011"_str),
+    fax_code("0000001010100"_str), fax_code("0000001010101"_str), fax_code("0000001011010"_str),
+    fax_code("0000001011011"_str), fax_code("0000001100100"_str), fax_code("0000001100101"_str),
 };
 
-constexpr FaxCode shared_makeup[] {
-    fax_code("00000001000"),  fax_code("00000001100"),  fax_code("00000001101"),
-    fax_code("000000010010"), fax_code("000000010011"), fax_code("000000010100"),
-    fax_code("000000010101"), fax_code("000000010110"), fax_code("000000010111"),
-    fax_code("000000011100"), fax_code("000000011101"), fax_code("000000011110"),
-    fax_code("000000011111"),
+constexpr array<FaxCode, 13> shared_makeup {
+    fax_code("00000001000"_str),  fax_code("00000001100"_str),  fax_code("00000001101"_str),
+    fax_code("000000010010"_str), fax_code("000000010011"_str), fax_code("000000010100"_str),
+    fax_code("000000010101"_str), fax_code("000000010110"_str), fax_code("000000010111"_str),
+    fax_code("000000011100"_str), fax_code("000000011101"_str), fax_code("000000011110"_str),
+    fax_code("000000011111"_str),
 };
 
 struct FaxNode {
-    unsigned child[2] {};
-    int      run = -1;
+    array<unsigned, 2> child {};
+    int                run = -1;
 };
 
 struct FaxTree {
-    FaxNode  nodes[256] {};
-    unsigned used = 1;
+    array<FaxNode, 256> nodes {};
+    unsigned            used = 1;
 
     constexpr auto add(FaxCode code, unsigned run) -> void {
         unsigned node = 0;
         for (unsigned remaining = code.size; remaining != 0; --remaining) {
             const auto bit  = (code.bits >> (remaining - 1)) & 1;
-            auto&      next = nodes[node].child[bit];
+            auto&      next = nodes[usize(node)].child[usize(bit)];
             if (next == 0) next = used++;
             node = next;
         }
-        nodes[node].run = int(run);
+        nodes[usize(node)].run = int(run);
     }
 };
 
@@ -253,9 +270,9 @@ constexpr auto make_fax_tree(bool black) -> FaxTree {
     FaxTree     tree;
     const auto& terminating = black ? black_terminating : white_terminating;
     const auto& makeup      = black ? black_makeup : white_makeup;
-    for (unsigned i = 0; i < 64; ++i) tree.add(terminating[i], i);
-    for (unsigned i = 0; i < 27; ++i) tree.add(makeup[i], (i + 1) * 64);
-    for (unsigned i = 0; i < 13; ++i) tree.add(shared_makeup[i], 1792 + i * 64);
+    for (unsigned i = 0; i < 64; ++i) tree.add(terminating[usize(i)], i);
+    for (unsigned i = 0; i < 27; ++i) tree.add(makeup[usize(i)], (i + 1) * 64);
+    for (unsigned i = 0; i < 13; ++i) tree.add(shared_makeup[usize(i)], 1792 + i * 64);
     return tree;
 }
 
@@ -275,7 +292,7 @@ public:
             array<u8, 1> octet {};
             auto         read = read_bmp_bytes(input_, octet.as_mut_slice());
             if (read.is_err()) return Err(read.unwrap_err());
-            next_ = unsigned(octet.as_slice().as_raw_ptr()[0]);
+            next_ = octet.as_slice()[usize()].to_primitive();
             bits_ = 8;
         }
         --bits_;
@@ -301,12 +318,12 @@ public:
             const auto value = next.unwrap();
             prefix           = (prefix << 1) | value;
             ++length;
-            node = tree.nodes[node].child[value];
+            node = tree.nodes[usize(node)].child[usize(value)];
             if (node == 0) {
                 if (allow_eol && prefix == 0) return fill_and_eol(length);
                 return Err(Error::InvalidBmp());
             }
-            const auto run = tree.nodes[node].run;
+            const auto run = tree.nodes[usize(node)].run;
             if (run >= 0) return Ok(unsigned(run));
         }
     }
@@ -344,7 +361,7 @@ auto decode_huffman(const Bitmap& bitmap, Box<dyn<io::Read>>& input, licolor::Pi
     for (unsigned file_y = 0; file_y < height; ++file_y) {
         auto row = output.row(u32(bitmap.top_down ? file_y : height - 1 - file_y));
         if (row.is_err()) return Err(pixel_error(row.unwrap_err()));
-        auto*    pixels = row.unwrap().as_raw_ptr();
+        auto     pixels = row.unwrap();
         unsigned x      = 0;
         bool     black = false, first = true;
         while (x < width) {
@@ -353,8 +370,8 @@ auto decode_huffman(const Bitmap& bitmap, Box<dyn<io::Read>>& input, licolor::Pi
             const auto count = run.unwrap();
             const auto index = black ? 1u : 0u;
             if (count != 0 && index >= bitmap.color_count) return Err(Error::InvalidBmp());
-            for (unsigned i = 0; i < count; ++i, pixels += 3)
-                store_color(pixels, bitmap.colors[index]);
+            for (unsigned i = 0; i < count; ++i)
+                store_color(pixels, usize(x + i) * usize(3), bitmap.colors[usize(index)]);
             x += count;
             black = ! black;
             first = false;

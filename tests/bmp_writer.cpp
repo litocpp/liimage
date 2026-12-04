@@ -43,7 +43,7 @@ using PixelFormat = licolor::PixelFormat;
 auto image(u32 width, u32 height, PixelFormat format, slice<u8> bytes, liimage::Limits limits = {})
     -> liimage::Image {
     auto buffer = licolor::PixelBuffer::make(width, height, format, bytes.len()).unwrap();
-    rstd::mem::memcpy(buffer.bytes_mut().as_raw_ptr(), bytes.as_raw_ptr(), bytes.len());
+    rstd::slice_::copy_from_slice(buffer.view_mut().bytes, bytes);
     return liimage::Image::from_pixels(rstd::move(buffer), limits).unwrap();
 }
 } // namespace

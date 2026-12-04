@@ -62,7 +62,7 @@ struct Limits {
     usize max_input_bytes { 256 * 1024 * 1024 };
     usize max_raster_bytes { 256 * 1024 * 1024 };
     usize max_png_image_bytes { 256 * 1024 * 1024 };
-    // Applied to each codec's dynamic scratch and each raster row buffer.
+    // Applied to each codec's scratch, each resize node, and standalone raster rows.
     usize max_working_bytes { 256 * 1024 * 1024 };
     usize max_jpeg_coefficient_bytes { 256 * 1024 * 1024 };
     usize max_png_chunks { 65536 };
@@ -80,6 +80,8 @@ public:
     ~Region();
 
     auto info() const noexcept -> ImageInfo;
+    // Retained row and filter buffers owned by this resize node.
+    auto resize_buffer_bytes() const noexcept -> usize;
     // ForwardRows accepts full-width rectangles in increasing order without overlap.
     // A failed request may invalidate pixels already written to the destination.
     auto prepare_to(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty>;
@@ -114,6 +116,11 @@ public:
 
     auto info() const noexcept -> ImageInfo;
     auto crop(Rect rect) && -> ImageResult<Image>;
+    // Uses pixel-centered Lanczos3 with premultiplied alpha. Output is forward-only
+    // unless the dimensions are unchanged.
+    auto resize(u32 width, u32 height) && -> ImageResult<Image>;
+    // Fits within the box, preserving aspect ratio to the nearest pixel without enlarging.
+    auto thumbnail(u32 max_width, u32 max_height) && -> ImageResult<Image>;
     auto region() && -> ImageResult<Region>;
     auto materialize() && -> ImageResult<licolor::PixelBuffer>;
 
@@ -189,3 +196,5 @@ struct Impl<error::Error, liimage::Error> : DefaultInImpl<error::Error, liimage:
     }
 };
 } // namespace rstd
+
+#include "resize.hpp"

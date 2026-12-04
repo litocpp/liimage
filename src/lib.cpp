@@ -17,13 +17,6 @@ auto pixel_error(licolor::PixelError error) -> Error {
     return Error::InvalidPixels();
 }
 
-auto raster(u32 width, u32 height, licolor::PixelFormat format, usize limit)
-    -> ImageResult<licolor::PixelBuffer> {
-    auto result = licolor::PixelBuffer::make(width, height, format, limit);
-    if (result.is_err()) return Err(pixel_error(result.unwrap_err()));
-    return Ok(result.unwrap());
-}
-
 auto copy_rows(licolor::PixelView input, licolor::PixelViewMut output) -> ImageResult<empty> {
     for (u32 y {}; y < input.height; ++y) {
         auto from = input.row(y);
@@ -35,7 +28,19 @@ auto copy_rows(licolor::PixelView input, licolor::PixelViewMut output) -> ImageR
     }
     return Ok(empty {});
 }
+
+auto rounded_dimension(u64 numerator, u64 denominator) noexcept -> u32 {
+    const auto rounded = (numerator + denominator / u64(2)) / denominator;
+    return u32(static_cast<rstd::uint32_t>(rstd::cmp::max(rounded, u64(1)).to_primitive()));
+}
 } // namespace
+
+auto raster(u32 width, u32 height, licolor::PixelFormat format, usize limit)
+    -> ImageResult<licolor::PixelBuffer> {
+    auto result = licolor::PixelBuffer::make(width, height, format, limit);
+    if (result.is_err()) return Err(pixel_error(result.unwrap_err()));
+    return Ok(result.unwrap());
+}
 
 struct ImageState {
     ImageInfo                     source;
@@ -45,6 +50,7 @@ struct ImageState {
     Option<lipng::StreamDecoder>  png;
     Option<licolor::PixelBuffer>  pixels;
     Option<licolor::PixelBuffer>  row;
+    Option<Resizer>               resizer;
     u32                           next_row {};
     bool                          failed = false, finished = false;
 
@@ -77,6 +83,7 @@ struct ImageState {
     }
 
     auto read_source_row(mut_ref<u8[]> output) -> ImageResult<empty> {
+        if (resizer.is_some()) return resizer->read_row(output);
         if (jpeg.is_some()) {
             auto read = jpeg->read_row(output);
             if (read.is_err()) return Err(Error::Jpeg(read.unwrap_err()));
@@ -88,6 +95,7 @@ struct ImageState {
     }
 
     auto finish_rows() -> ImageResult<empty> {
+        if (resizer.is_some()) return resizer->finish();
         if (jpeg.is_some()) {
             auto done = jpeg->finish();
             if (done.is_err()) return Err(Error::Jpeg(done.unwrap_err()));
@@ -98,26 +106,41 @@ struct ImageState {
         return Ok(empty {});
     }
 
+    auto make_row() -> ImageResult<empty> {
+        if (row.is_some()) return Ok(empty {});
+        const auto reserved = resizer.is_some() ? resizer->buffer_bytes() : usize();
+        auto       made =
+            raster(source.width, u32(1), source.pixel_format, limits.max_working_bytes - reserved);
+        if (made.is_err()) return Err(made.unwrap_err());
+        row = Some(made.unwrap());
+        return Ok(empty {});
+    }
+
     auto read_rows(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
-        if (row.is_none()) {
-            auto made = raster(source.width, u32(1), source.pixel_format, limits.max_working_bytes);
-            if (made.is_err()) return Err(made.unwrap_err());
-            row = Some(made.unwrap());
+        const bool full_width = rect.width == source.width;
+        if (! full_width || next_row < rect.y) {
+            auto made = make_row();
+            if (made.is_err()) return made;
+        }
+        while (next_row < rect.y) {
+            auto skipped = read_source_row(row->view_mut().bytes);
+            if (skipped.is_err()) return skipped;
+            ++next_row;
         }
         for (u32 y {}; y < rect.height; ++y) {
-            do {
-                auto ready = read_source_row(row->view_mut().bytes);
-                if (ready.is_err()) return ready;
-                ++next_row;
-            } while (next_row <= rect.y + y);
+            auto to = destination.row(y);
+            if (to.is_err()) return Err(pixel_error(to.unwrap_err()));
+            auto output = to.unwrap();
+            auto ready  = read_source_row(full_width ? output : row->view_mut().bytes);
+            if (ready.is_err()) return ready;
+            ++next_row;
+            if (full_width) continue;
             auto part = row->view().subview(rect.x, u32(), rect.width, u32(1));
             if (part.is_err()) return Err(pixel_error(part.unwrap_err()));
             auto from = part.unwrap().row(u32());
-            auto to   = destination.row(y);
             if (from.is_err()) return Err(pixel_error(from.unwrap_err()));
-            if (to.is_err()) return Err(pixel_error(to.unwrap_err()));
             auto source = from.unwrap();
-            rstd::mem::memcpy(to.unwrap().as_raw_ptr(), source.as_raw_ptr(), source.len());
+            rstd::mem::memcpy(output.as_raw_ptr(), source.as_raw_ptr(), source.len());
         }
         return Ok(empty {});
     }
@@ -262,6 +285,45 @@ auto Image::crop(Rect rect) && -> ImageResult<Image> {
     return Ok(Image(rstd::exchange(state_, nullptr)));
 }
 
+auto Image::resize(u32 width, u32 height) && -> ImageResult<Image> {
+    if (! state_ || state_->failed) return Err(Error::InvalidState());
+    if (width == u32() || height == u32()) return Err(Error::InvalidRegion());
+    auto info = state_->info();
+    if (info.width == width && info.height == height)
+        return Ok(Image(rstd::exchange(state_, nullptr)));
+
+    info.width        = width;
+    info.height       = height;
+    info.access       = Access::ForwardRows;
+    const auto limits = state_->limits;
+    auto       node   = Box<ImageState>::try_make(info, limits);
+    if (node.is_err()) return Err(Error::Allocation());
+    auto upstream = rstd::move(*this).region();
+    if (upstream.is_err()) return Err(upstream.unwrap_err());
+    auto resized = Resizer::make(upstream.unwrap(), width, height, limits.max_working_bytes);
+    if (resized.is_err()) return Err(resized.unwrap_err());
+    auto image     = node.unwrap();
+    image->resizer = Some(resized.unwrap());
+    return Ok(Image(rstd::move(image).into_raw().as_raw_ptr()));
+}
+
+auto Image::thumbnail(u32 max_width, u32 max_height) && -> ImageResult<Image> {
+    if (! state_ || state_->failed) return Err(Error::InvalidState());
+    if (max_width == u32() || max_height == u32()) return Err(Error::InvalidRegion());
+    const auto info = state_->info();
+    if (info.width <= max_width && info.height <= max_height)
+        return rstd::move(*this).resize(info.width, info.height);
+
+    const auto width_product  = u64(info.width.to_primitive()) * u64(max_height.to_primitive());
+    const auto height_product = u64(info.height.to_primitive()) * u64(max_width.to_primitive());
+    if (width_product >= height_product) {
+        const auto height = rounded_dimension(height_product, u64(info.width.to_primitive()));
+        return rstd::move(*this).resize(max_width, height);
+    }
+    const auto width = rounded_dimension(width_product, u64(info.height.to_primitive()));
+    return rstd::move(*this).resize(width, max_height);
+}
+
 auto Image::region() && -> ImageResult<Region> {
     if (! state_ || state_->failed) return Err(Error::InvalidState());
     return Ok(Region(rstd::exchange(state_, nullptr)));
@@ -269,6 +331,12 @@ auto Image::region() && -> ImageResult<Region> {
 
 auto Region::info() const noexcept -> ImageInfo {
     return state_ ? state_->info() : ImageInfo {};
+}
+
+auto Region::resize_buffer_bytes() const noexcept -> usize {
+    if (! state_ || state_->resizer.is_none()) return usize();
+    return state_->resizer->buffer_bytes() +
+           (state_->row.is_some() ? state_->row->bytes().len() : usize());
 }
 
 auto Region::prepare_to(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
@@ -310,6 +378,7 @@ auto Region::finish() -> ImageResult<empty> {
     state_->png      = None();
     state_->row      = None();
     state_->pixels   = None();
+    state_->resizer  = None();
     state_->finished = true;
     return Ok(empty {});
 }

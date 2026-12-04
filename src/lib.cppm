@@ -14,6 +14,7 @@ namespace liimage
 {
 struct ImageState;
 struct RegionState;
+struct AnimationState;
 struct PipelineAccess;
 } // namespace liimage
 
@@ -158,6 +159,45 @@ public:
     // Writes uncompressed top-down BMP, preserving 8-bit samples and straight alpha.
     auto write_bmp(mut_ref<dyn<rstd::io::Write>> sink,
                    usize max_output_bytes = usize(256 * 1024 * 1024)) && -> ImageResult<empty>;
+};
+
+using Disposal = ligif::Disposal;
+
+struct AnimationFrame {
+    Image    image;
+    Rect     source_rect;
+    u32      delay_ms {};
+    Disposal disposal = Disposal::Unspecified;
+};
+
+class Animation {
+    Option<Box<AnimationState>> state_;
+    explicit Animation(Box<AnimationState> state) noexcept;
+
+public:
+    Animation(Animation&&) noexcept;
+    auto operator=(Animation&&) noexcept -> Animation&;
+    ~Animation();
+
+    // The slice must remain valid for the duration of decoding.
+    static auto open(slice<u8> bytes, Limits limits = {}) -> ImageResult<Animation>;
+    // A reader supplies one GIF stream through its trailer.
+    static auto open(Box<dyn<rstd::io::Read>> input, Limits limits = {}) -> ImageResult<Animation>;
+
+    template<typename R>
+        requires rstd::Impled<R, rstd::io::Read>
+    static auto open(R input, Limits limits = {}) -> ImageResult<Animation> {
+        auto source = Box<dyn<rstd::io::Read>>::try_make(rstd::move(input));
+        if (source.is_err()) return Err(Error::Allocation());
+        return open(source.unwrap(), limits);
+    }
+
+    // Full canvas dimensions and the pixel format and access of each returned frame.
+    auto info() const noexcept -> ImageInfo;
+    // Total plays so far specified by the stream, including the first. Zero means infinite.
+    auto loop_count() const noexcept -> u32;
+    // Each returned image owns its fully composed canvas. None indicates the trailer.
+    auto next_frame() -> ImageResult<Option<AnimationFrame>>;
 };
 } // namespace liimage
 

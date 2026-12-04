@@ -55,6 +55,7 @@ auto make_producer(Args&&... args) -> ImageResult<Producer> {
 
 struct PipelineAccess {
     static auto image(Producer producer, Limits limits) -> ImageResult<Image>;
+    static auto image(licolor::PixelBuffer pixels, Format format, Limits limits) -> ImageResult<Image>;
     static auto region(Producer producer) -> ImageResult<Region>;
     static auto status(const Region& region) noexcept -> ProducerStatus;
 };

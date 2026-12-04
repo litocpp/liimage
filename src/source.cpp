@@ -208,11 +208,20 @@ public:
 };
 
 using BufferedSource = rstd::io::BufReader<Box<dyn<rstd::io::Read>>>;
-constexpr usize webp_prefix_bytes(12);
+constexpr usize image_prefix_bytes(8), webp_prefix_bytes(12);
+
+auto make_buffered_source(Box<dyn<rstd::io::Read>> input, Limits limits)
+    -> ImageResult<BufferedSource> {
+    auto source =
+        BufferedSource::try_make_in(rstd::move(input),
+                                    ::alloc::Global {},
+                                    rstd::min(rstd::io::DEFAULT_BUF_SIZE, limits.max_input_bytes));
+    if (source.is_err()) return Err(Error::Allocation());
+    return Ok(source.unwrap());
+}
 
 template<typename Decoder>
-auto open_materialized_source(BufferedSource reader, Format format, Limits limits)
-    -> ImageResult<Producer> {
+auto open_prefixed_decoder(BufferedSource reader, Limits limits) -> ImageResult<Decoder> {
     array<u8, 12> saved {};
     const auto    buffered = reader.buffer();
     const auto    count    = buffered.len();
@@ -222,21 +231,108 @@ auto open_materialized_source(BufferedSource reader, Format format, Limits limit
                                             { limits.max_input_bytes, limits.max_raster_bytes },
                                             limits.max_working_bytes);
     if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
+    return Ok(opened.unwrap());
+}
+
+template<typename Decoder>
+auto open_materialized_source(BufferedSource reader, Format format, Limits limits)
+    -> ImageResult<Producer> {
+    auto opened = open_prefixed_decoder<Decoder>(rstd::move(reader), limits);
+    if (opened.is_err()) return Err(opened.unwrap_err());
     return make_producer<MaterializedSource<Decoder>>(
         opened.unwrap(), format, limits.allow_full_decode_fallback);
 }
 } // namespace
 
+struct AnimationState {
+    ligif::AnimationDecoder decoder;
+    Limits                  limits;
+
+    AnimationState(ligif::AnimationDecoder decoder, Limits limits)
+        : decoder(rstd::move(decoder)), limits(limits) {}
+};
+
+Animation::Animation(Box<AnimationState> state) noexcept: state_(Some(rstd::move(state))) {
+}
+Animation::Animation(Animation&& other) noexcept: state_(other.state_.take()) {
+}
+auto Animation::operator=(Animation&& other) noexcept -> Animation& {
+    if (this != &other) state_ = other.state_.take();
+    return *this;
+}
+Animation::~Animation() = default;
+
+auto Animation::open(slice<u8> bytes, Limits limits) -> ImageResult<Animation> {
+    if (bytes.len() > limits.max_input_bytes) return Err(Error::LimitExceeded());
+    return open(rstd::io::Cursor(bytes), limits);
+}
+
+auto Animation::open(Box<dyn<rstd::io::Read>> input, Limits limits) -> ImageResult<Animation> {
+    const auto request = rstd::min(image_prefix_bytes, limits.max_input_bytes);
+    if (request == usize()) return Err(Error::LimitExceeded());
+    auto made = make_buffered_source(rstd::move(input), limits);
+    if (made.is_err()) return Err(made.unwrap_err());
+    auto reader = made.unwrap();
+    auto peeked = reader.peek_prefix(request);
+    if (peeked.is_err()) return Err(Error::Io(peeked.unwrap_err()));
+    const auto prefix = peeked.unwrap();
+    if (! ligif::matches_signature(prefix)) {
+        if (request < image_prefix_bytes && prefix.len() == request)
+            return Err(Error::LimitExceeded());
+        return Err(Error::UnknownFormat());
+    }
+    if (! limits.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
+
+    auto opened = open_prefixed_decoder<ligif::StreamDecoder>(rstd::move(reader), limits);
+    if (opened.is_err()) return Err(opened.unwrap_err());
+    auto decoder = opened.unwrap().into_animation();
+    if (decoder.is_err()) return Err(source_error(decoder.unwrap_err()));
+    auto state = Box<AnimationState>::try_make(decoder.unwrap(), limits);
+    if (state.is_err()) return Err(Error::Allocation());
+    return Ok(Animation(state.unwrap()));
+}
+
+auto Animation::info() const noexcept -> ImageInfo {
+    if (state_.is_none()) return {};
+    const auto header = (*state_)->decoder.info();
+    return { header.width, header.height, header.pixel_format(), Format::Gif, Access::Random };
+}
+
+auto Animation::loop_count() const noexcept -> u32 {
+    return state_.is_some() ? (*state_)->decoder.loop_count() : u32(1);
+}
+
+auto Animation::next_frame() -> ImageResult<Option<AnimationFrame>> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    auto decoded = (*state_)->decoder.next_frame();
+    if (decoded.is_err()) {
+        state_ = None();
+        return Err(source_error(decoded.unwrap_err()));
+    }
+    auto frame = decoded.unwrap();
+    if (frame.is_none()) return Ok(Option<AnimationFrame>());
+
+    auto       decoded_frame = frame.unwrap();
+    const auto metadata      = decoded_frame.info;
+    auto       image =
+        PipelineAccess::image(rstd::move(decoded_frame.pixels), Format::Gif, (*state_)->limits);
+    if (image.is_err()) {
+        state_ = None();
+        return Err(image.unwrap_err());
+    }
+    return Ok(Option<AnimationFrame>(
+        Some(AnimationFrame { image.unwrap(),
+                              { metadata.left, metadata.top, metadata.width, metadata.height },
+                              metadata.delay_ms,
+                              metadata.disposal })));
+}
+
 auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io::ReadRange> range)
     -> ImageResult<Producer> {
-    constexpr usize prefix_bytes(8);
-    const auto      request = rstd::min(prefix_bytes, limits.max_input_bytes);
+    const auto request = rstd::min(image_prefix_bytes, limits.max_input_bytes);
     if (request == usize()) return Err(Error::LimitExceeded());
-    auto made =
-        BufferedSource::try_make_in(rstd::move(input),
-                                    ::alloc::Global {},
-                                    rstd::min(rstd::io::DEFAULT_BUF_SIZE, limits.max_input_bytes));
-    if (made.is_err()) return Err(Error::Allocation());
+    auto made = make_buffered_source(rstd::move(input), limits);
+    if (made.is_err()) return Err(made.unwrap_err());
     auto reader = made.unwrap();
     auto peeked = reader.peek_prefix(request);
     if (peeked.is_err()) return Err(Error::Io(peeked.unwrap_err()));

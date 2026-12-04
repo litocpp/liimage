@@ -113,11 +113,13 @@ namespace
 {
 struct MemoryProducer : ProducerDefaults {
     licolor::PixelBuffer pixels;
+    Format               format;
 
-    explicit MemoryProducer(licolor::PixelBuffer pixels): pixels(rstd::move(pixels)) {}
+    MemoryProducer(licolor::PixelBuffer pixels, Format format)
+        : pixels(rstd::move(pixels)), format(format) {}
 
     auto status() const -> ProducerStatus {
-        return { .image = { pixels.width(), pixels.height(), pixels.format() } };
+        return { .image = { pixels.width(), pixels.height(), pixels.format(), format } };
     }
 
     auto prepare(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
@@ -244,11 +246,16 @@ auto Image::open(Box<dyn<rstd::io::Read>> input, Limits limits) -> ImageResult<I
 }
 
 auto Image::from_pixels(licolor::PixelBuffer pixels, Limits limits) -> ImageResult<Image> {
+    return PipelineAccess::image(rstd::move(pixels), Format::Memory, limits);
+}
+
+auto PipelineAccess::image(licolor::PixelBuffer pixels, Format format, Limits limits)
+    -> ImageResult<Image> {
     auto valid = pixels.view().validate();
     if (valid.is_err()) return Err(pixel_error(valid.unwrap_err()));
-    auto source = make_producer<MemoryProducer>(rstd::move(pixels));
+    auto source = make_producer<MemoryProducer>(rstd::move(pixels), format);
     if (source.is_err()) return Err(source.unwrap_err());
-    return PipelineAccess::image(source.unwrap(), limits);
+    return image(source.unwrap(), limits);
 }
 
 auto Image::info() const noexcept -> ImageInfo {

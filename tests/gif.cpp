@@ -40,6 +40,15 @@ constexpr auto animated      = "\x47\x49\x46\x38\x39\x61\x03\x00\x02\x00\x81\x00
                                "\x01\x30\x01\x0c\x01\x53\x00\x3b"_bytes;
 constexpr auto opaque_pixels = "\x11\x22\x33\xff\x44\x55\x66\xff\x77\x88\x99\xff\x00\x00\x00\xff"
                                "\x77\x88\x99\xff\x44\x55\x66\xff"_bytes;
+constexpr auto partial_animation =
+    "GIF89a\x02\x00\x02\x00\x81\x00\x00\x00\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00\xff"
+    "\x21\xff\x0bNETSCAPE2.0\x03\x01\x02\x00\x00"
+    "\x21\xf9\x04\x04\x03\x00\x00\x00\x2c\x00\x00\x00\x00\x02\x00\x02\x00\x00"
+    "\x02\x04\x0c\xc3\x30\x05\x00"
+    "\x21\xf9\x04\x0c\x07\x00\x00\x00\x2c\x01\x00\x00\x00\x01\x00\x01\x00\x00"
+    "\x02\x02\x54\x01\x00"
+    "\x21\xf9\x04\x04\x02\x00\x00\x00\x2c\x00\x00\x01\x00\x01\x00\x01\x00\x00"
+    "\x02\x02\x5c\x01\x00\x3b"_bytes;
 } // namespace
 
 TEST(GifSource, DelaysMaterializationAndStopsAtTrailer) {
@@ -120,4 +129,98 @@ TEST(GifSource, FinishReportsTruncatedTrailer) {
     auto finished = region.finish();
     ASSERT_TRUE(finished.is_err());
     EXPECT_TRUE(finished.unwrap_err().is_Gif());
+}
+
+TEST(GifAnimation, ExposesMetadataAndIndependentFrameImages) {
+    auto opened = liimage::Animation::open(partial_animation);
+    ASSERT_TRUE(opened.is_ok());
+    auto animation = opened.unwrap();
+    EXPECT_EQ(animation.loop_count(), u32(3));
+    EXPECT_EQ(animation.info().width, u32(2));
+    EXPECT_EQ(animation.info().height, u32(2));
+    EXPECT_TRUE(animation.info().pixel_format == licolor::PixelFormat::Rgba8);
+
+    auto first = animation.next_frame().unwrap().unwrap();
+    EXPECT_EQ(first.delay_ms, u32(30));
+    EXPECT_TRUE(first.disposal == liimage::Disposal::Keep);
+    EXPECT_TRUE(first.image.info().format == liimage::Format::Gif);
+    EXPECT_TRUE(first.image.info().access == liimage::Access::Random);
+
+    auto second = animation.next_frame().unwrap().unwrap();
+    EXPECT_EQ(second.delay_ms, u32(70));
+    EXPECT_TRUE(second.disposal == liimage::Disposal::Previous);
+    EXPECT_EQ(second.source_rect.x, u32(1));
+    EXPECT_EQ(second.source_rect.y, u32());
+    EXPECT_EQ(second.source_rect.width, u32(1));
+    EXPECT_EQ(second.source_rect.height, u32(1));
+
+    auto third = animation.next_frame().unwrap().unwrap();
+    EXPECT_EQ(third.delay_ms, u32(20));
+    EXPECT_TRUE(animation.next_frame().unwrap().is_none());
+
+    auto first_pixels = rstd::move(first.image).materialize().unwrap();
+    EXPECT_EQ(first_pixels.bytes(),
+              "\xff\x00\x00\xff\xff\x00\x00\xff"
+              "\xff\x00\x00\xff\xff\x00\x00\xff"_bytes);
+    auto         region = rstd::move(second.image).tile_cache().unwrap().region().unwrap();
+    array<u8, 4> storage {};
+    auto         output = licolor::PixelViewMut {
+        u32(1), u32(1), licolor::PixelFormat::Rgba8, usize(4), storage.as_mut_slice()
+    };
+    ASSERT_TRUE(region.prepare_to({ u32(1), u32(), u32(1), u32(1) }, output).is_ok());
+    EXPECT_EQ(storage.as_slice(), "\x00\xff\x00\xff"_bytes);
+    EXPECT_TRUE(region.finish().is_ok());
+
+    auto third_pixels = rstd::move(third.image).materialize().unwrap();
+    EXPECT_EQ(third_pixels.bytes(),
+              "\xff\x00\x00\xff\xff\x00\x00\xff"
+              "\x00\x00\xff\xff\xff\x00\x00\xff"_bytes);
+}
+
+TEST(GifAnimation, LeavesReaderAtTrailer) {
+    Vec<u8> bytes;
+    bytes.extend_from_slice(animated);
+    bytes.extend_from_slice("next image"_bytes);
+    usize position {};
+    auto  opened = liimage::Animation::open(
+        CountingInput { bytes.as_slice(), mut_ref<usize>::from_ref(position) });
+    ASSERT_TRUE(opened.is_ok());
+    auto animation = opened.unwrap();
+    EXPECT_EQ(animation.loop_count(), u32());
+    ASSERT_TRUE(animation.next_frame().unwrap().is_some());
+    EXPECT_LT(position, animated.len());
+    ASSERT_TRUE(animation.next_frame().unwrap().is_some());
+    EXPECT_TRUE(animation.next_frame().unwrap().is_none());
+    EXPECT_EQ(position, animated.len());
+    EXPECT_TRUE(animation.next_frame().unwrap().is_none());
+    EXPECT_EQ(position, animated.len());
+}
+
+TEST(GifAnimation, ReportsTruncatedTrailerAfterFrames) {
+    auto opened = liimage::Animation::open(animated.subslice(usize(), animated.len() - usize(1)));
+    ASSERT_TRUE(opened.is_ok());
+    auto animation = opened.unwrap();
+    ASSERT_TRUE(animation.next_frame().unwrap().is_some());
+    ASSERT_TRUE(animation.next_frame().unwrap().is_some());
+    auto truncated = animation.next_frame();
+    ASSERT_TRUE(truncated.is_err());
+    EXPECT_TRUE(truncated.unwrap_err().is_Gif());
+    auto again = animation.next_frame();
+    ASSERT_TRUE(again.is_err());
+    EXPECT_TRUE(again.unwrap_err().is_InvalidState());
+}
+
+TEST(GifAnimation, ProbesSignatureAndHonorsLimits) {
+    auto unknown = liimage::Animation::open("not a GIF"_bytes);
+    ASSERT_TRUE(unknown.is_err());
+    EXPECT_TRUE(unknown.unwrap_err().is_UnknownFormat());
+
+    auto fallback = liimage::Animation::open(animated, { .allow_full_decode_fallback = false });
+    ASSERT_TRUE(fallback.is_err());
+    EXPECT_TRUE(fallback.unwrap_err().is_UnsupportedAccess());
+
+    auto limited =
+        liimage::Animation::open(animated, { .max_input_bytes = animated.len() - usize(1) });
+    ASSERT_TRUE(limited.is_err());
+    EXPECT_TRUE(limited.unwrap_err().is_LimitExceeded());
 }

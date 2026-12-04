@@ -8,11 +8,11 @@ authors = ["hypengw <hypengwip@gmail.com>"]
 name = "liimage"
 module = "liimage"
 archive = "liimage"
-sources = ["src/lib.cppm", "src/lib.cpp", "src/resize.cpp"]
+sources = ["src/lib.cppm", "src/lib.cpp", "src/resize.cpp", "src/tile.cpp"]
 
 [[test]]
 name = "liimage-tests"
-sources = ["tests/main.cpp", "tests/regions.cpp", "tests/resize.cpp"]
+sources = ["tests/main.cpp", "tests/regions.cpp", "tests/resize.cpp", "tests/tiles.cpp"]
 
 [profile.base]
 exceptions = false

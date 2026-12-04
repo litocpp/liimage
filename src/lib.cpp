@@ -11,22 +11,24 @@ auto valid_rect(Rect rect, u32 width, u32 height) noexcept -> bool {
            rect.width <= width - rect.x && rect.height <= height - rect.y;
 }
 
+struct TileSpan {
+    u32 start, length;
+};
+
+auto tile_span(u32 offset, u32 length, u32 size, u32 index) noexcept -> Option<TileSpan> {
+    const auto end   = offset + length;
+    const auto first = offset / size;
+    const auto last  = (end - u32(1)) / size;
+    if (index > last - first) return None();
+    const auto tile  = (first + index) * size;
+    const auto start = rstd::cmp::max(tile, offset);
+    return Some(TileSpan { start - offset, rstd::min(size - (start - tile), end - start) });
+}
+
 auto pixel_error(licolor::PixelError error) -> Error {
     if (error == licolor::PixelError::LimitExceeded) return Error::LimitExceeded();
     if (error == licolor::PixelError::Allocation) return Error::Allocation();
     return Error::InvalidPixels();
-}
-
-auto copy_rows(licolor::PixelView input, licolor::PixelViewMut output) -> ImageResult<empty> {
-    for (u32 y {}; y < input.height; ++y) {
-        auto from = input.row(y);
-        if (from.is_err()) return Err(pixel_error(from.unwrap_err()));
-        auto to = output.row(y);
-        if (to.is_err()) return Err(pixel_error(to.unwrap_err()));
-        rstd::mem::memcpy(
-            to.unwrap().as_raw_ptr(), from.unwrap().as_raw_ptr(), from.unwrap().len());
-    }
-    return Ok(empty {});
 }
 
 auto rounded_dimension(u64 numerator, u64 denominator) noexcept -> u32 {
@@ -42,6 +44,18 @@ auto jpeg_thumbnail_scale(ImageInfo source, u32 width, u32 height) noexcept -> l
     return lijpeg::Scale::Full;
 }
 } // namespace
+
+auto copy_rows(licolor::PixelView input, licolor::PixelViewMut output) -> ImageResult<empty> {
+    for (u32 y {}; y < input.height; ++y) {
+        auto from = input.row(y);
+        if (from.is_err()) return Err(pixel_error(from.unwrap_err()));
+        auto to = output.row(y);
+        if (to.is_err()) return Err(pixel_error(to.unwrap_err()));
+        rstd::mem::memcpy(
+            to.unwrap().as_raw_ptr(), from.unwrap().as_raw_ptr(), from.unwrap().len());
+    }
+    return Ok(empty {});
+}
 
 auto raster(u32 width, u32 height, licolor::PixelFormat format, usize limit)
     -> ImageResult<licolor::PixelBuffer> {
@@ -59,6 +73,7 @@ struct ImageState {
     Option<licolor::PixelBuffer>  pixels;
     Option<licolor::PixelBuffer>  row;
     Option<Resizer>               resizer;
+    Option<TileCache>             tiles;
     u32                           next_row {};
     bool                          failed = false, finished = false;
 
@@ -69,7 +84,15 @@ struct ImageState {
         auto info   = source;
         info.width  = view.width;
         info.height = view.height;
+        if (tiles.is_some()) info.access = tiles->access();
         return info;
+    }
+
+    auto first_available_row() const noexcept -> u32 {
+        if (failed || finished) return view.height;
+        const auto first = tiles.is_some() ? tiles->first_available_row() : next_row;
+        if (first <= view.y) return u32();
+        return rstd::min(first - view.y, view.height);
     }
 
     auto load() -> ImageResult<empty> {
@@ -114,6 +137,12 @@ struct ImageState {
         return Ok(empty {});
     }
 
+    auto finish_input() -> ImageResult<empty> {
+        if (tiles.is_some()) return tiles->finish();
+        if (source.access == Access::ForwardRows) return finish_rows();
+        return load();
+    }
+
     auto make_row() -> ImageResult<empty> {
         if (row.is_some()) return Ok(empty {});
         const auto reserved = resizer.is_some() ? resizer->buffer_bytes() : usize();
@@ -154,6 +183,7 @@ struct ImageState {
     }
 
     auto read_rect(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
+        if (tiles.is_some()) return tiles->read(rect, destination);
         if (source.access == Access::ForwardRows) return read_rows(rect, destination);
         auto ready = load();
         if (ready.is_err()) return ready;
@@ -351,6 +381,25 @@ auto Image::thumbnail(u32 max_width, u32 max_height) && -> ImageResult<Image> {
     return rstd::move(*this).resize(width, height);
 }
 
+auto Image::tile_cache(TileOptions options) && -> ImageResult<Image> {
+    if (! state_ || state_->failed) return Err(Error::InvalidState());
+    if (options.width == u32() || options.height == u32() || options.max_tiles == usize() ||
+        options.max_bands == usize())
+        return Err(Error::InvalidRegion());
+
+    const auto limits = state_->limits;
+    auto       node   = Box<ImageState>::try_make(state_->info(), limits);
+    if (node.is_err()) return Err(Error::Allocation());
+    auto upstream = rstd::move(*this).region();
+    if (upstream.is_err()) return Err(upstream.unwrap_err());
+    auto cached = TileCache::make(upstream.unwrap(), options, limits.max_working_bytes);
+    if (cached.is_err()) return Err(cached.unwrap_err());
+    auto image           = node.unwrap();
+    image->tiles         = Some(cached.unwrap());
+    image->source.access = image->tiles->access();
+    return Ok(Image(rstd::move(image).into_raw().as_raw_ptr()));
+}
+
 auto Image::region() && -> ImageResult<Region> {
     if (! state_ || state_->failed) return Err(Error::InvalidState());
     return Ok(Region(rstd::exchange(state_, nullptr)));
@@ -366,6 +415,25 @@ auto Region::resize_buffer_bytes() const noexcept -> usize {
            (state_->row.is_some() ? state_->row->bytes().len() : usize());
 }
 
+auto Region::tile_buffer_bytes() const noexcept -> usize {
+    return state_ && state_->tiles.is_some() ? state_->tiles->buffer_bytes() : usize();
+}
+
+auto Region::first_available_row() const noexcept -> u32 {
+    return state_ ? state_->first_available_row() : u32();
+}
+
+auto Region::tile_rect(u32 column, u32 row) const noexcept -> ImageResult<Rect> {
+    if (! state_ || state_->failed || state_->finished) return Err(Error::InvalidState());
+    if (state_->tiles.is_none()) return Err(Error::UnsupportedAccess());
+    const auto view    = state_->view;
+    const auto options = state_->tiles->options();
+    const auto x       = tile_span(view.x, view.width, options.width, column);
+    const auto y       = tile_span(view.y, view.height, options.height, row);
+    if (x.is_none() || y.is_none()) return Err(Error::InvalidRegion());
+    return Ok(Rect { x->start, y->start, x->length, y->length });
+}
+
 auto Region::prepare_to(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
     if (! state_ || state_->failed || state_->finished) return Err(Error::InvalidState());
     const auto view = state_->view;
@@ -376,30 +444,27 @@ auto Region::prepare_to(Rect rect, licolor::PixelViewMut destination) -> ImageRe
     auto valid = destination.validate();
     if (valid.is_err()) return Err(pixel_error(valid.unwrap_err()));
     if (state_->source.access == Access::ForwardRows &&
-        (rect.x != u32() || rect.width != view.width || view.y + rect.y < state_->next_row))
+        (rect.x != u32() || rect.width != view.width))
         return Err(Error::UnsupportedAccess());
+    if (rect.y < state_->first_available_row()) return Err(Error::UnsupportedAccess());
     rect.x += view.x;
     rect.y += view.y;
     auto result = state_->read_rect(rect, destination);
-    if (result.is_err()) state_->failed = true;
+    if (result.is_err()) {
+        state_->failed = true;
+        state_->tiles  = None();
+    }
     return result;
 }
 
 auto Region::finish() -> ImageResult<empty> {
     if (! state_ || state_->failed) return Err(Error::InvalidState());
     if (state_->finished) return Ok(empty {});
-    if (state_->source.access == Access::ForwardRows) {
-        auto done = state_->finish_rows();
-        if (done.is_err()) {
-            state_->failed = true;
-            return done;
-        }
-    } else {
-        auto ready = state_->load();
-        if (ready.is_err()) {
-            state_->failed = true;
-            return ready;
-        }
+    auto done     = state_->finish_input();
+    state_->tiles = None();
+    if (done.is_err()) {
+        state_->failed = true;
+        return done;
     }
     state_->jpeg     = None();
     state_->png      = None();
@@ -413,8 +478,9 @@ auto Region::finish() -> ImageResult<empty> {
 auto Image::materialize() && -> ImageResult<licolor::PixelBuffer> {
     if (! state_ || state_->failed) return Err(Error::InvalidState());
     const auto view = state_->view;
-    if (state_->source.access != Access::ForwardRows && view.x == u32() && view.y == u32() &&
-        view.width == state_->source.width && view.height == state_->source.height) {
+    if (state_->tiles.is_none() && state_->source.access != Access::ForwardRows &&
+        view.x == u32() && view.y == u32() && view.width == state_->source.width &&
+        view.height == state_->source.height) {
         auto ready = state_->load();
         if (ready.is_err()) {
             state_->failed = true;

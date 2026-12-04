@@ -43,11 +43,17 @@ enum class Access
 {
     Random,
     ForwardRows,
-    Materialize
+    Materialize,
+    Windowed
 };
 
 struct Rect {
     u32 x {}, y {}, width {}, height {};
+};
+
+struct TileOptions {
+    u32   width { 128 }, height { 128 };
+    usize max_tiles { 16 }, max_bands { 2 };
 };
 
 struct ImageInfo {
@@ -62,7 +68,7 @@ struct Limits {
     usize max_input_bytes { 256 * 1024 * 1024 };
     usize max_raster_bytes { 256 * 1024 * 1024 };
     usize max_png_image_bytes { 256 * 1024 * 1024 };
-    // Applied to each codec's scratch, each resize node, and standalone raster rows.
+    // Applied to each codec's scratch, each resize or tile node, and standalone raster rows.
     usize max_working_bytes { 256 * 1024 * 1024 };
     usize max_jpeg_coefficient_bytes { 256 * 1024 * 1024 };
     usize max_png_chunks { 65536 };
@@ -82,7 +88,14 @@ public:
     auto info() const noexcept -> ImageInfo;
     // Retained row and filter buffers owned by this resize node.
     auto resize_buffer_bytes() const noexcept -> usize;
+    // Retained tile or band buffers and slot metadata owned by this tile node.
+    auto tile_buffer_bytes() const noexcept -> usize;
+    // The visible height denotes an exhausted or ended session.
+    auto first_available_row() const noexcept -> u32;
+    // Zero-based tile coordinates in the visible view, clipped to the crop edges.
+    auto tile_rect(u32 column, u32 row) const noexcept -> ImageResult<Rect>;
     // ForwardRows accepts full-width rectangles in increasing order without overlap.
+    // Windowed accepts rectangles starting at or below first_available_row().
     // A failed request may invalidate pixels already written to the destination.
     auto prepare_to(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty>;
     // Validates the remainder of the source and ends the session.
@@ -122,6 +135,9 @@ public:
     // Fits within the box, preserving aspect ratio to the nearest pixel without enlarging.
     // An uncropped baseline JPEG may be decoded at reduced resolution.
     auto thumbnail(u32 max_width, u32 max_height) && -> ImageResult<Image>;
+    // Random sources cache rectangles. Forward sources cache full-width tile bands.
+    // The working limit can reduce the number of retained tiles or bands.
+    auto tile_cache(TileOptions options = {}) && -> ImageResult<Image>;
     auto region() && -> ImageResult<Region>;
     auto materialize() && -> ImageResult<licolor::PixelBuffer>;
 
@@ -199,3 +215,4 @@ struct Impl<error::Error, liimage::Error> : DefaultInImpl<error::Error, liimage:
 } // namespace rstd
 
 #include "resize.hpp"
+#include "tile.hpp"

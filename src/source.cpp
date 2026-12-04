@@ -151,6 +151,52 @@ public:
         return Ok(pixels_.take());
     }
 };
+
+class WebpSource : public ProducerDefaults {
+    ImageInfo                     info_;
+    bool                          allow_materialize_;
+    Option<liwebp::StreamDecoder> decoder_;
+    Option<licolor::PixelBuffer>  pixels_;
+
+    auto load_pixels() -> ImageResult<empty> {
+        if (pixels_.is_some()) return Ok(empty {});
+        if (! allow_materialize_) return Err(Error::UnsupportedAccess());
+        auto decoded = decoder_.take().unwrap().decode();
+        if (decoded.is_err()) return Err(Error::Webp(decoded.unwrap_err()));
+        pixels_      = Some(rstd::move(decoded.unwrap().pixels));
+        info_.access = Access::Random;
+        return Ok(empty {});
+    }
+
+public:
+    WebpSource(liwebp::StreamDecoder decoder, bool allow_materialize)
+        : info_ { decoder.info().width,
+                  decoder.info().height,
+                  decoder.info().pixel_format(),
+                  Format::Webp,
+                  Access::Materialize },
+          allow_materialize_(allow_materialize),
+          decoder_(Some(rstd::move(decoder))) {}
+
+    auto status() const -> ProducerStatus { return { .image = info_ }; }
+
+    auto prepare(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
+        auto ready = load_pixels();
+        if (ready.is_err()) return ready;
+        auto part = pixels_->view().subview(rect.x, rect.y, rect.width, rect.height);
+        if (part.is_err()) return Err(pixel_error(part.unwrap_err()));
+        return copy_rows(part.unwrap(), destination);
+    }
+
+    auto finish() -> ImageResult<empty> { return load_pixels(); }
+
+    auto take_pixels(usize limit) -> ImageResult<Option<licolor::PixelBuffer>> {
+        auto ready = load_pixels();
+        if (ready.is_err()) return Err(ready.unwrap_err());
+        if (pixels_->bytes().len() > limit) return Err(Error::LimitExceeded());
+        return Ok(pixels_.take());
+    }
+};
 } // namespace
 
 auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io::ReadRange> range)
@@ -180,8 +226,27 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
     }
     const auto is_png = lipng::matches_signature(prefix);
     if (! is_png && ! lijpeg::matches_signature(prefix)) {
-        if (request < prefix_bytes && prefix.len() == request) return Err(Error::LimitExceeded());
-        return Err(Error::UnknownFormat());
+        constexpr usize webp_prefix_bytes(12);
+        const auto      webp_request = rstd::min(webp_prefix_bytes, limits.max_input_bytes);
+        auto            webp_peeked  = reader.peek_prefix(webp_request);
+        if (webp_peeked.is_err()) return Err(Error::Io(webp_peeked.unwrap_err()));
+        const auto webp_prefix = webp_peeked.unwrap();
+        if (! liwebp::matches_signature(webp_prefix)) {
+            if (webp_request < webp_prefix_bytes && webp_prefix.len() == webp_request)
+                return Err(Error::LimitExceeded());
+            return Err(Error::UnknownFormat());
+        }
+
+        array<u8, 12> saved {};
+        rstd::mem::memcpy(
+            saved.as_mut_slice().as_raw_ptr(), webp_prefix.as_raw_ptr(), webp_prefix_bytes);
+        auto opened = liwebp::StreamDecoder::open_with_prefix(
+            rstd::move(reader).into_inner(),
+            saved.as_slice(),
+            { limits.max_input_bytes, limits.max_raster_bytes },
+            limits.max_working_bytes);
+        if (opened.is_err()) return Err(Error::Webp(opened.unwrap_err()));
+        return make_producer<WebpSource>(opened.unwrap(), limits.allow_full_decode_fallback);
     }
 
     auto buffered = Box<dyn<rstd::io::Read>>::try_make(rstd::move(reader));

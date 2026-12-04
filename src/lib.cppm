@@ -5,6 +5,7 @@ export import rstd;
 export import licolor;
 import lijpeg;
 import lipng;
+import liwebp;
 
 using namespace rstd::prelude;
 
@@ -31,7 +32,8 @@ class Error {
               (Png, (lipng::Error cause;)),
               (Jpeg, (lijpeg::Error cause;)),
               (InvalidBmp),
-              (UnsupportedBmp))
+              (UnsupportedBmp),
+              (Webp, (liwebp::Error cause;)))
 };
 
 template<typename T>
@@ -42,7 +44,8 @@ enum class Format
     Memory,
     Png,
     Jpeg,
-    Bmp
+    Bmp,
+    Webp
 };
 enum class Access
 {
@@ -73,7 +76,7 @@ struct Limits {
     usize max_input_bytes { 256 * 1024 * 1024 };
     usize max_raster_bytes { 256 * 1024 * 1024 };
     usize max_png_image_bytes { 256 * 1024 * 1024 };
-    // Applied to each codec's scratch, resize, cache, and standalone raster rows.
+    // Applies to codec scratch, resize, caches, and standalone raster rows.
     usize max_working_bytes { 256 * 1024 * 1024 };
     usize max_jpeg_coefficient_bytes { 256 * 1024 * 1024 };
     usize max_png_chunks { 65536 };
@@ -201,6 +204,9 @@ struct Impl<fmt::Display, liimage::Error> : ImplBase<liimage::Error> {
             RSTD_CASE(UnsupportedBmp) {
                 return f.write_str("unsupported BMP encoding"_str);
             }
+            RSTD_CASE(Webp, cause) {
+                return f.write_fmt(fmt::Arguments::make("{}", cause));
+            }
         }
         return false;
     }
@@ -220,6 +226,9 @@ struct Impl<error::Error, liimage::Error> : DefaultInImpl<error::Error, liimage:
                 return Some(dyn<error::Error>::from_ref(cause));
             }
             RSTD_CASE(Jpeg, cause) {
+                return Some(dyn<error::Error>::from_ref(cause));
+            }
+            RSTD_CASE(Webp, cause) {
                 return Some(dyn<error::Error>::from_ref(cause));
             }
         default: return None();

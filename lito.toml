@@ -12,7 +12,7 @@ sources = ["src/lib.cppm", "src/lib.cpp", "src/source.cpp", "src/bmp.cpp", "src/
 
 [[test]]
 name = "liimage-tests"
-sources = ["tests/main.cpp", "tests/regions.cpp", "tests/resize.cpp", "tests/tiles.cpp", "tests/bmp.cpp", "tests/bmp_runs.cpp", "tests/bmp_writer.cpp", "tests/webp.cpp"]
+sources = ["tests/main.cpp", "tests/regions.cpp", "tests/resize.cpp", "tests/tiles.cpp", "tests/bmp.cpp", "tests/bmp_runs.cpp", "tests/bmp_writer.cpp", "tests/webp.cpp", "tests/gif.cpp"]
 
 [profile.base]
 safety = true
@@ -25,6 +25,7 @@ licolor = { version = "0.1.0", pub = true }
 lipng = { version = "0.1.0" }
 lijpeg = { version = "0.1.0" }
 liwebp = { version = "0.1.0" }
+ligif = { version = "0.1.0" }
 
 [dev-dependencies]
 rstd-test = { version = "0.1.17" }

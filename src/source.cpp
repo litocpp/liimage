@@ -33,6 +33,14 @@ auto source_error(lipng::Error error) -> Error {
     return Error::Png(rstd::move(error));
 }
 
+auto source_error(liwebp::Error error) -> Error {
+    return Error::Webp(rstd::move(error));
+}
+
+auto source_error(ligif::Error error) -> Error {
+    return Error::Gif(rstd::move(error));
+}
+
 auto decode_pixels(lijpeg::StreamDecoder decoder, usize) -> ImageResult<licolor::PixelBuffer> {
     auto decoded = rstd::move(decoder).decode();
     if (decoded.is_err()) return Err(source_error(decoded.unwrap_err()));
@@ -152,28 +160,29 @@ public:
     }
 };
 
-class WebpSource : public ProducerDefaults {
-    ImageInfo                     info_;
-    bool                          allow_materialize_;
-    Option<liwebp::StreamDecoder> decoder_;
-    Option<licolor::PixelBuffer>  pixels_;
+template<typename Decoder>
+class MaterializedSource : public ProducerDefaults {
+    ImageInfo                    info_;
+    bool                         allow_materialize_;
+    Option<Decoder>              decoder_;
+    Option<licolor::PixelBuffer> pixels_;
 
     auto load_pixels() -> ImageResult<empty> {
         if (pixels_.is_some()) return Ok(empty {});
         if (! allow_materialize_) return Err(Error::UnsupportedAccess());
         auto decoded = decoder_.take().unwrap().decode();
-        if (decoded.is_err()) return Err(Error::Webp(decoded.unwrap_err()));
+        if (decoded.is_err()) return Err(source_error(decoded.unwrap_err()));
         pixels_      = Some(rstd::move(decoded.unwrap().pixels));
         info_.access = Access::Random;
         return Ok(empty {});
     }
 
 public:
-    WebpSource(liwebp::StreamDecoder decoder, bool allow_materialize)
+    MaterializedSource(Decoder decoder, Format format, bool allow_materialize)
         : info_ { decoder.info().width,
                   decoder.info().height,
                   decoder.info().pixel_format(),
-                  Format::Webp,
+                  format,
                   Access::Materialize },
           allow_materialize_(allow_materialize),
           decoder_(Some(rstd::move(decoder))) {}
@@ -197,6 +206,25 @@ public:
         return Ok(pixels_.take());
     }
 };
+
+using BufferedSource = rstd::io::BufReader<Box<dyn<rstd::io::Read>>>;
+constexpr usize webp_prefix_bytes(12);
+
+template<typename Decoder>
+auto open_materialized_source(BufferedSource reader, Format format, Limits limits)
+    -> ImageResult<Producer> {
+    array<u8, 12> saved {};
+    const auto    buffered = reader.buffer();
+    const auto    count    = buffered.len();
+    rstd::slice_::copy_from_slice(saved.as_mut_slice().subslice(usize(), count), buffered);
+    auto opened = Decoder::open_with_prefix(rstd::move(reader).into_inner(),
+                                            saved.as_slice().subslice(usize(), count),
+                                            { limits.max_input_bytes, limits.max_raster_bytes },
+                                            limits.max_working_bytes);
+    if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
+    return make_producer<MaterializedSource<Decoder>>(
+        opened.unwrap(), format, limits.allow_full_decode_fallback);
+}
 } // namespace
 
 auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io::ReadRange> range)
@@ -204,11 +232,10 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
     constexpr usize prefix_bytes(8);
     const auto      request = rstd::min(prefix_bytes, limits.max_input_bytes);
     if (request == usize()) return Err(Error::LimitExceeded());
-    using Buffered = rstd::io::BufReader<Box<dyn<rstd::io::Read>>>;
     auto made =
-        Buffered::try_make_in(rstd::move(input),
-                              ::alloc::Global {},
-                              rstd::min(rstd::io::DEFAULT_BUF_SIZE, limits.max_input_bytes));
+        BufferedSource::try_make_in(rstd::move(input),
+                                    ::alloc::Global {},
+                                    rstd::min(rstd::io::DEFAULT_BUF_SIZE, limits.max_input_bytes));
     if (made.is_err()) return Err(Error::Allocation());
     auto reader = made.unwrap();
     auto peeked = reader.peek_prefix(request);
@@ -224,11 +251,14 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
                         rstd::move(range),
                         limits);
     }
+    if (ligif::matches_signature(prefix))
+        return open_materialized_source<ligif::StreamDecoder>(
+            rstd::move(reader), Format::Gif, limits);
+
     const auto is_png = lipng::matches_signature(prefix);
     if (! is_png && ! lijpeg::matches_signature(prefix)) {
-        constexpr usize webp_prefix_bytes(12);
-        const auto      webp_request = rstd::min(webp_prefix_bytes, limits.max_input_bytes);
-        auto            webp_peeked  = reader.peek_prefix(webp_request);
+        const auto webp_request = rstd::min(webp_prefix_bytes, limits.max_input_bytes);
+        auto       webp_peeked  = reader.peek_prefix(webp_request);
         if (webp_peeked.is_err()) return Err(Error::Io(webp_peeked.unwrap_err()));
         const auto webp_prefix = webp_peeked.unwrap();
         if (! liwebp::matches_signature(webp_prefix)) {
@@ -237,15 +267,8 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
             return Err(Error::UnknownFormat());
         }
 
-        array<u8, 12> saved {};
-        rstd::slice_::copy_from_slice(saved.as_mut_slice(), webp_prefix);
-        auto opened = liwebp::StreamDecoder::open_with_prefix(
-            rstd::move(reader).into_inner(),
-            saved.as_slice(),
-            { limits.max_input_bytes, limits.max_raster_bytes },
-            limits.max_working_bytes);
-        if (opened.is_err()) return Err(Error::Webp(opened.unwrap_err()));
-        return make_producer<WebpSource>(opened.unwrap(), limits.allow_full_decode_fallback);
+        return open_materialized_source<liwebp::StreamDecoder>(
+            rstd::move(reader), Format::Webp, limits);
     }
 
     auto buffered = Box<dyn<rstd::io::Read>>::try_make(rstd::move(reader));

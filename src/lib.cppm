@@ -3,6 +3,7 @@ module;
 export module liimage;
 export import rstd;
 export import licolor;
+import ligif;
 import lijpeg;
 import lipng;
 import liwebp;
@@ -33,7 +34,8 @@ class Error {
               (Jpeg, (lijpeg::Error cause;)),
               (InvalidBmp),
               (UnsupportedBmp),
-              (Webp, (liwebp::Error cause;)))
+              (Webp, (liwebp::Error cause;)),
+              (Gif, (ligif::Error cause;)))
 };
 
 template<typename T>
@@ -45,7 +47,8 @@ enum class Format
     Png,
     Jpeg,
     Bmp,
-    Webp
+    Webp,
+    Gif
 };
 enum class Access
 {
@@ -207,6 +210,9 @@ struct Impl<fmt::Display, liimage::Error> : ImplBase<liimage::Error> {
             RSTD_CASE(Webp, cause) {
                 return f.write_fmt(fmt::Arguments::make("{}", cause));
             }
+            RSTD_CASE(Gif, cause) {
+                return f.write_fmt(fmt::Arguments::make("{}", cause));
+            }
         }
         return false;
     }
@@ -229,6 +235,9 @@ struct Impl<error::Error, liimage::Error> : DefaultInImpl<error::Error, liimage:
                 return Some(dyn<error::Error>::from_ref(cause));
             }
             RSTD_CASE(Webp, cause) {
+                return Some(dyn<error::Error>::from_ref(cause));
+            }
+            RSTD_CASE(Gif, cause) {
                 return Some(dyn<error::Error>::from_ref(cause));
             }
         default: return None();

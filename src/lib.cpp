@@ -227,13 +227,25 @@ Region::~Region() {
 
 auto Image::open(slice<u8> bytes, Limits limits) -> ImageResult<Image> {
     if (bytes.len() > limits.max_input_bytes) return Err(Error::LimitExceeded());
+    if (matches_bmp_signature(bytes)) {
+        auto source = rstd::io::SharedReadAt::try_make(rstd::io::Cursor(bytes));
+        if (source.is_err()) return Err(Error::Allocation());
+        auto range =
+            rstd::io::ReadRange::make(source.unwrap(), u64(), u64(bytes.len().to_primitive()));
+        if (range.is_err()) return Err(Error::Io(range.unwrap_err()));
+        return open(range.unwrap(), limits);
+    }
     return open(rstd::io::Cursor(bytes), limits);
 }
 
 auto Image::open(rstd::io::ReadRange input, Limits limits) -> ImageResult<Image> {
     if (input.len() > u64(limits.max_input_bytes.to_primitive()))
         return Err(Error::LimitExceeded());
-    return open(rstd::move(input).into_reader(), limits);
+    auto reader = Box<dyn<rstd::io::Read>>::try_make(input.reader());
+    if (reader.is_err()) return Err(Error::Allocation());
+    auto source = open_source(reader.unwrap(), limits, Some(rstd::move(input)));
+    if (source.is_err()) return Err(source.unwrap_err());
+    return PipelineAccess::image(source.unwrap(), limits);
 }
 
 auto Image::open(Box<dyn<rstd::io::Read>> input, Limits limits) -> ImageResult<Image> {

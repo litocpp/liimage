@@ -59,7 +59,11 @@ struct PipelineAccess {
     static auto status(const Region& region) noexcept -> ProducerStatus;
 };
 
-auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits) -> ImageResult<Producer>;
+auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits,
+                 Option<rstd::io::ReadRange> range = {}) -> ImageResult<Producer>;
+auto matches_bmp_signature(slice<u8> prefix) noexcept -> bool;
+auto open_bmp(Box<dyn<rstd::io::Read>> input, slice<u8> prefix,
+              Option<rstd::io::ReadRange> range, Limits limits) -> ImageResult<Producer>;
 auto pixel_error(licolor::PixelError error) -> Error;
 auto raster(u32 width, u32 height, licolor::PixelFormat format, usize limit)
     -> ImageResult<licolor::PixelBuffer>;

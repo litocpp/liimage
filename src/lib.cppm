@@ -29,7 +29,9 @@ class Error {
               (Allocation),
               (Io, (rstd::io::Error cause;)),
               (Png, (lipng::Error cause;)),
-              (Jpeg, (lijpeg::Error cause;)))
+              (Jpeg, (lijpeg::Error cause;)),
+              (InvalidBmp),
+              (UnsupportedBmp))
 };
 
 template<typename T>
@@ -39,7 +41,8 @@ enum class Format
 {
     Memory,
     Png,
-    Jpeg
+    Jpeg,
+    Bmp
 };
 enum class Access
 {
@@ -126,6 +129,7 @@ public:
         return open(source.unwrap(), limits);
     }
 
+    // Uncompressed BMP can read pixel rectangles directly from the range.
     static auto open(rstd::io::ReadRange input, Limits limits = {}) -> ImageResult<Image>;
     static auto from_pixels(licolor::PixelBuffer pixels, Limits limits = {}) -> ImageResult<Image>;
 
@@ -187,6 +191,12 @@ struct Impl<fmt::Display, liimage::Error> : ImplBase<liimage::Error> {
             }
             RSTD_CASE(Jpeg, cause) {
                 return f.write_fmt(fmt::Arguments::make("{}", cause));
+            }
+            RSTD_CASE(InvalidBmp) {
+                return f.write_str("invalid BMP data"_str);
+            }
+            RSTD_CASE(UnsupportedBmp) {
+                return f.write_str("unsupported BMP encoding"_str);
             }
         }
         return false;

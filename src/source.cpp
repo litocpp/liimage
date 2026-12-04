@@ -153,7 +153,8 @@ public:
 };
 } // namespace
 
-auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits) -> ImageResult<Producer> {
+auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io::ReadRange> range)
+    -> ImageResult<Producer> {
     constexpr usize prefix_bytes(8);
     const auto      request = rstd::min(prefix_bytes, limits.max_input_bytes);
     if (request == usize()) return Err(Error::LimitExceeded());
@@ -168,6 +169,15 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits) -> ImageResult<P
     if (peeked.is_err()) return Err(Error::Io(peeked.unwrap_err()));
     const auto prefix = peeked.unwrap();
 
+    if (matches_bmp_signature(prefix)) {
+        array<u8, 8> saved {};
+        rstd::mem::memcpy(saved.as_mut_slice().as_raw_ptr(), prefix.as_raw_ptr(), prefix.len());
+        const auto count = prefix.len();
+        return open_bmp(rstd::move(reader).into_inner(),
+                        saved.as_slice().subslice(usize(), count),
+                        rstd::move(range),
+                        limits);
+    }
     const auto is_png = lipng::matches_signature(prefix);
     if (! is_png && ! lijpeg::matches_signature(prefix)) {
         if (request < prefix_bytes && prefix.len() == request) return Err(Error::LimitExceeded());

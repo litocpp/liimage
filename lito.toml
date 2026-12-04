@@ -1,0 +1,27 @@
+[package]
+name = "liimage"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+authors = ["hypengw <hypengwip@gmail.com>"]
+
+[lib]
+name = "liimage"
+module = "liimage"
+archive = "liimage"
+
+[[test]]
+name = "liimage-tests"
+sources = ["tests/main.cpp", "tests/regions.cpp"]
+
+[profile.base]
+exceptions = false
+rtti = false
+
+[dependencies]
+rstd-std = { version = "0.1.17", pub = true }
+licolor = { version = "0.1.0", pub = true }
+lipng = { version = "0.1.0" }
+lijpeg = { version = "0.1.0" }
+
+[dev-dependencies]
+rstd-test = { version = "0.1.17" }

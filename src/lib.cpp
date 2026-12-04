@@ -15,35 +15,43 @@ struct TileSpan {
     u32 start, length;
 };
 
-auto tile_span(u32 offset, u32 length, u32 size, u32 index) noexcept -> Option<TileSpan> {
-    const auto end   = offset + length;
-    const auto first = offset / size;
-    const auto last  = (end - u32(1)) / size;
-    if (index > last - first) return None();
-    const auto tile  = (first + index) * size;
-    const auto start = rstd::cmp::max(tile, offset);
-    return Some(TileSpan { start - offset, rstd::min(size - (start - tile), end - start) });
+auto narrow(u64 value) noexcept -> u32 {
+    return u32(static_cast<rstd::uint32_t>(value.to_primitive()));
 }
+
+auto tile_span(u32 phase, u32 length, u32 size, u32 index) noexcept -> Option<TileSpan> {
+    const auto offset = u64(phase.to_primitive());
+    const auto end    = offset + u64(length.to_primitive());
+    const auto step   = u64(size.to_primitive());
+    const auto tile   = u64(index.to_primitive()) * step;
+    if (tile >= end) return None();
+    const auto start = rstd::cmp::max(tile, offset);
+    return Some(TileSpan { narrow(start - offset), narrow(rstd::min(tile + step, end) - start) });
+}
+
+auto rounded_dimension(u64 numerator, u64 denominator) noexcept -> u32 {
+    const auto rounded = (numerator + denominator / u64(2)) / denominator;
+    return narrow(rstd::cmp::max(rounded, u64(1)));
+}
+
+auto phase_at(u32 phase, u32 offset, u32 size) noexcept -> u32 {
+    return narrow((u64(phase.to_primitive()) + u64(offset.to_primitive())) %
+                  u64(size.to_primitive()));
+}
+
+template<typename T>
+void destroy(T* state) noexcept {
+    if (state) {
+        auto storage = Box<T>::from_raw(rstd::mut_ptr<T>::from_raw_parts(state));
+    }
+}
+} // namespace
 
 auto pixel_error(licolor::PixelError error) -> Error {
     if (error == licolor::PixelError::LimitExceeded) return Error::LimitExceeded();
     if (error == licolor::PixelError::Allocation) return Error::Allocation();
     return Error::InvalidPixels();
 }
-
-auto rounded_dimension(u64 numerator, u64 denominator) noexcept -> u32 {
-    const auto rounded = (numerator + denominator / u64(2)) / denominator;
-    return u32(static_cast<rstd::uint32_t>(rstd::cmp::max(rounded, u64(1)).to_primitive()));
-}
-
-auto jpeg_thumbnail_scale(ImageInfo source, u32 width, u32 height) noexcept -> lijpeg::Scale {
-    const auto shrink = rstd::min(source.width / width, source.height / height);
-    if (shrink >= u32(16)) return lijpeg::Scale::Eighth;
-    if (shrink >= u32(8)) return lijpeg::Scale::Quarter;
-    if (shrink >= u32(4)) return lijpeg::Scale::Half;
-    return lijpeg::Scale::Full;
-}
-} // namespace
 
 auto copy_rows(licolor::PixelView input, licolor::PixelViewMut output) -> ImageResult<empty> {
     for (u32 y {}; y < input.height; ++y) {
@@ -65,140 +73,129 @@ auto raster(u32 width, u32 height, licolor::PixelFormat format, usize limit)
 }
 
 struct ImageState {
-    ImageInfo                     source;
-    Rect                          view;
-    Limits                        limits;
-    Option<lijpeg::StreamDecoder> jpeg;
-    Option<lipng::StreamDecoder>  png;
-    Option<licolor::PixelBuffer>  pixels;
-    Option<licolor::PixelBuffer>  row;
-    Option<Resizer>               resizer;
-    Option<TileCache>             tiles;
-    u32                           next_row {};
-    bool                          failed = false, finished = false;
+    Producer producer;
+    Limits   limits;
 
-    ImageState(ImageInfo info, Limits limits)
-        : source(info), view { u32(), u32(), info.width, info.height }, limits(limits) {}
+    ImageState(Producer source, Limits limits): producer(rstd::move(source)), limits(limits) {}
+};
 
-    auto info() const noexcept -> ImageInfo {
-        auto info   = source;
-        info.width  = view.width;
-        info.height = view.height;
-        if (tiles.is_some()) info.access = tiles->access();
-        return info;
+struct RegionState {
+    Option<Producer> producer;
+    ProducerStatus   last {};
+    bool             failed = false;
+
+    explicit RegionState(Producer source): producer(Some(rstd::move(source))) {}
+
+    auto status() const noexcept -> ProducerStatus {
+        return producer.is_some() ? (*producer)->status() : last;
     }
 
-    auto first_available_row() const noexcept -> u32 {
-        if (failed || finished) return view.height;
-        const auto first = tiles.is_some() ? tiles->first_available_row() : next_row;
-        if (first <= view.y) return u32();
-        return rstd::min(first - view.y, view.height);
-    }
-
-    auto load() -> ImageResult<empty> {
-        if (pixels.is_some()) return Ok(empty {});
-        if (! limits.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
-        if (jpeg.is_some()) {
-            auto decoded = rstd::move(jpeg.take().unwrap()).decode();
-            if (decoded.is_err()) return Err(Error::Jpeg(decoded.unwrap_err()));
-            pixels = Some(rstd::move(decoded.unwrap().pixels));
-        } else {
-            auto decoded = rstd::move(png.take().unwrap()).decode();
-            if (decoded.is_err()) return Err(Error::Png(decoded.unwrap_err()));
-            auto expanded = lipng::to_pixels(decoded.unwrap(), limits.max_raster_bytes);
-            if (expanded.is_err()) return Err(Error::Png(expanded.unwrap_err()));
-            pixels = Some(expanded.unwrap());
-        }
-        source.access = Access::Random;
-        return Ok(empty {});
-    }
-
-    auto read_source_row(mut_ref<u8[]> output) -> ImageResult<empty> {
-        if (resizer.is_some()) return resizer->read_row(output);
-        if (jpeg.is_some()) {
-            auto read = jpeg->read_row(output);
-            if (read.is_err()) return Err(Error::Jpeg(read.unwrap_err()));
-        } else {
-            auto read = png->read_row(output);
-            if (read.is_err()) return Err(Error::Png(read.unwrap_err()));
-        }
-        return Ok(empty {});
-    }
-
-    auto finish_rows() -> ImageResult<empty> {
-        if (resizer.is_some()) return resizer->finish();
-        if (jpeg.is_some()) {
-            auto done = jpeg->finish();
-            if (done.is_err()) return Err(Error::Jpeg(done.unwrap_err()));
-        } else {
-            auto done = png->finish();
-            if (done.is_err()) return Err(Error::Png(done.unwrap_err()));
-        }
-        return Ok(empty {});
-    }
-
-    auto finish_input() -> ImageResult<empty> {
-        if (tiles.is_some()) return tiles->finish();
-        if (source.access == Access::ForwardRows) return finish_rows();
-        return load();
-    }
-
-    auto make_row() -> ImageResult<empty> {
-        if (row.is_some()) return Ok(empty {});
-        const auto reserved = resizer.is_some() ? resizer->buffer_bytes() : usize();
-        auto       made =
-            raster(source.width, u32(1), source.pixel_format, limits.max_working_bytes - reserved);
-        if (made.is_err()) return Err(made.unwrap_err());
-        row = Some(made.unwrap());
-        return Ok(empty {});
-    }
-
-    auto read_rows(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
-        const bool full_width = rect.width == source.width;
-        if (! full_width || next_row < rect.y) {
-            auto made = make_row();
-            if (made.is_err()) return made;
-        }
-        while (next_row < rect.y) {
-            auto skipped = read_source_row(row->view_mut().bytes);
-            if (skipped.is_err()) return skipped;
-            ++next_row;
-        }
-        for (u32 y {}; y < rect.height; ++y) {
-            auto to = destination.row(y);
-            if (to.is_err()) return Err(pixel_error(to.unwrap_err()));
-            auto output = to.unwrap();
-            auto ready  = read_source_row(full_width ? output : row->view_mut().bytes);
-            if (ready.is_err()) return ready;
-            ++next_row;
-            if (full_width) continue;
-            auto part = row->view().subview(rect.x, u32(), rect.width, u32(1));
-            if (part.is_err()) return Err(pixel_error(part.unwrap_err()));
-            auto from = part.unwrap().row(u32());
-            if (from.is_err()) return Err(pixel_error(from.unwrap_err()));
-            auto source = from.unwrap();
-            rstd::mem::memcpy(output.as_raw_ptr(), source.as_raw_ptr(), source.len());
-        }
-        return Ok(empty {});
-    }
-
-    auto read_rect(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
-        if (tiles.is_some()) return tiles->read(rect, destination);
-        if (source.access == Access::ForwardRows) return read_rows(rect, destination);
-        auto ready = load();
-        if (ready.is_err()) return ready;
-        auto input = pixels->view().subview(rect.x, rect.y, rect.width, rect.height);
-        if (input.is_err()) return Err(pixel_error(input.unwrap_err()));
-        return copy_rows(input.unwrap(), destination);
+    void release() noexcept {
+        last              = status();
+        last.first_row    = last.image.height;
+        last.resize_bytes = usize();
+        last.tile_bytes   = usize();
+        producer          = None();
     }
 };
 
+auto PipelineAccess::image(Producer producer, Limits limits) -> ImageResult<Image> {
+    auto state = Box<ImageState>::try_make(rstd::move(producer), limits);
+    if (state.is_err()) return Err(Error::Allocation());
+    return Ok(Image(rstd::move(state.unwrap()).into_raw().as_raw_ptr()));
+}
+
+auto PipelineAccess::region(Producer producer) -> ImageResult<Region> {
+    auto state = Box<RegionState>::try_make(rstd::move(producer));
+    if (state.is_err()) return Err(Error::Allocation());
+    return Ok(Region(rstd::move(state.unwrap()).into_raw().as_raw_ptr()));
+}
+
+auto PipelineAccess::status(const Region& region) noexcept -> ProducerStatus {
+    return region.state_ ? region.state_->status() : ProducerStatus {};
+}
+
 namespace
 {
-void destroy(ImageState* state) noexcept {
-    if (state) {
-        auto storage = Box<ImageState>::from_raw(rstd::mut_ptr<ImageState>::from_raw_parts(state));
+struct MemoryProducer : ProducerDefaults {
+    licolor::PixelBuffer pixels;
+
+    explicit MemoryProducer(licolor::PixelBuffer pixels): pixels(rstd::move(pixels)) {}
+
+    auto status() const -> ProducerStatus {
+        return { .image = { pixels.width(), pixels.height(), pixels.format() } };
     }
+
+    auto prepare(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
+        auto area = pixels.view().subview(rect.x, rect.y, rect.width, rect.height);
+        if (area.is_err()) return Err(pixel_error(area.unwrap_err()));
+        return copy_rows(area.unwrap(), destination);
+    }
+
+    auto finish() -> ImageResult<empty> { return Ok(empty {}); }
+
+    auto take_pixels(usize limit) -> ImageResult<Option<licolor::PixelBuffer>> {
+        if (pixels.bytes().len() > limit) return Err(Error::LimitExceeded());
+        return Ok(Option<licolor::PixelBuffer>(Some(rstd::move(pixels))));
+    }
+};
+
+struct CropProducer : ProducerDefaults {
+    Region input;
+    Rect   area;
+
+    CropProducer(Region input, Rect area): input(rstd::move(input)), area(area) {}
+
+    auto status() const -> ProducerStatus {
+        auto info         = PipelineAccess::status(input);
+        info.image.width  = area.width;
+        info.image.height = area.height;
+        info.grid.x_phase = phase_at(info.grid.x_phase, area.x, info.grid.width);
+        info.grid.y_phase = phase_at(info.grid.y_phase, area.y, info.grid.height);
+        info.first_row =
+            info.first_row > area.y ? rstd::min(info.first_row - area.y, area.height) : u32();
+        return info;
+    }
+
+    auto prepare(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
+        rect.x += area.x;
+        rect.y += area.y;
+        return input.prepare_to(rect, destination);
+    }
+
+    auto finish() -> ImageResult<empty> { return input.finish(); }
+};
+
+struct CacheProducer : ProducerDefaults {
+    TileCache cache;
+    ImageInfo image;
+    bool      implicit;
+
+    CacheProducer(TileCache cache, ImageInfo image, bool implicit)
+        : cache(rstd::move(cache)), image(image), implicit(implicit) {}
+
+    auto status() const -> ProducerStatus {
+        const auto options = cache.options();
+        auto       info    = image;
+        info.access        = cache.access();
+        return { info,
+                 { options.width, options.height },
+                 cache.first_available_row(),
+                 implicit ? cache.resize_bytes() : usize(),
+                 cache.buffer_bytes() };
+    }
+
+    auto prepare(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
+        return cache.read(rect, destination);
+    }
+
+    auto finish() -> ImageResult<empty> { return cache.finish(); }
+};
+
+auto raw_region(ImageState*& state) -> ImageResult<Region> {
+    auto storage = Box<ImageState>::from_raw(
+        rstd::mut_ptr<ImageState>::from_raw_parts(rstd::exchange(state, nullptr)));
+    return PipelineAccess::region(rstd::move(storage->producer));
 }
 } // namespace
 
@@ -240,298 +237,234 @@ auto Image::open(rstd::io::ReadRange input, Limits limits) -> ImageResult<Image>
 }
 
 auto Image::open(Box<dyn<rstd::io::Read>> input, Limits limits) -> ImageResult<Image> {
-    constexpr usize prefix_bytes(8);
-    auto            request = rstd::min(prefix_bytes, limits.max_input_bytes);
-    if (request == usize()) return Err(Error::LimitExceeded());
-    using Buffered = rstd::io::BufReader<Box<dyn<rstd::io::Read>>>;
-    auto made =
-        Buffered::try_make_in(rstd::move(input),
-                              ::alloc::Global {},
-                              rstd::min(rstd::io::DEFAULT_BUF_SIZE, limits.max_input_bytes));
-    if (made.is_err()) return Err(Error::Allocation());
-    auto reader = made.unwrap();
-    auto peeked = reader.peek_prefix(request);
-    if (peeked.is_err()) return Err(Error::Io(peeked.unwrap_err()));
-    auto prefix = peeked.unwrap();
-
-    const auto is_png = lipng::matches_signature(prefix);
-    if (! is_png && ! lijpeg::matches_signature(prefix)) {
-        if (request < prefix_bytes && prefix.len() == request) return Err(Error::LimitExceeded());
-        return Err(Error::UnknownFormat());
-    }
-    auto buffered = Box<dyn<rstd::io::Read>>::try_make(rstd::move(reader));
-    if (buffered.is_err()) return Err(Error::Allocation());
-    if (is_png) {
-        auto opened = lipng::StreamDecoder::open(
-            buffered.unwrap(),
-            { limits.max_input_bytes, limits.max_png_image_bytes, limits.max_png_chunks },
-            limits.max_working_bytes);
-        if (opened.is_err()) return Err(Error::Png(opened.unwrap_err()));
-        auto       png    = opened.unwrap();
-        const auto header = png.info();
-        const auto access =
-            header.interlace == lipng::Interlace::None ? Access::ForwardRows : Access::Materialize;
-        auto state = Box<ImageState>::try_make(
-            ImageInfo { header.width, header.height, png.pixel_format(), Format::Png, access },
-            limits);
-        if (state.is_err()) return Err(Error::Allocation());
-        auto image = state.unwrap();
-        image->png = Some(rstd::move(png));
-        return Ok(Image(rstd::move(image).into_raw().as_raw_ptr()));
-    }
-    auto opened = lijpeg::StreamDecoder::open(
-        buffered.unwrap(),
-        { limits.max_input_bytes, limits.max_jpeg_coefficient_bytes, limits.max_raster_bytes },
-        limits.max_working_bytes);
-    if (opened.is_err()) return Err(Error::Jpeg(opened.unwrap_err()));
-    auto       jpeg   = opened.unwrap();
-    const auto header = jpeg.info();
-    auto       state  = Box<ImageState>::try_make(
-        ImageInfo { header.width,
-                    header.height,
-                    header.pixel_format(),
-                    Format::Jpeg,
-                    jpeg.supports_rows() ? Access::ForwardRows : Access::Materialize,
-                    header.cmyk_inverted },
-        limits);
-    if (state.is_err()) return Err(Error::Allocation());
-    auto image  = state.unwrap();
-    image->jpeg = Some(rstd::move(jpeg));
-    return Ok(Image(rstd::move(image).into_raw().as_raw_ptr()));
+    auto source = open_source(rstd::move(input), limits);
+    if (source.is_err()) return Err(source.unwrap_err());
+    return PipelineAccess::image(source.unwrap(), limits);
 }
 
 auto Image::from_pixels(licolor::PixelBuffer pixels, Limits limits) -> ImageResult<Image> {
     auto valid = pixels.view().validate();
     if (valid.is_err()) return Err(pixel_error(valid.unwrap_err()));
-    auto state = Box<ImageState>::try_make(
-        ImageInfo { pixels.width(), pixels.height(), pixels.format() }, limits);
-    if (state.is_err()) return Err(Error::Allocation());
-    auto image    = state.unwrap();
-    image->pixels = Some(rstd::move(pixels));
-    return Ok(Image(rstd::move(image).into_raw().as_raw_ptr()));
+    auto source = make_producer<MemoryProducer>(rstd::move(pixels));
+    if (source.is_err()) return Err(source.unwrap_err());
+    return PipelineAccess::image(source.unwrap(), limits);
 }
 
 auto Image::info() const noexcept -> ImageInfo {
-    return state_ ? state_->info() : ImageInfo {};
+    auto info = state_ ? state_->producer->status().image : ImageInfo {};
+    if (info.access == Access::ForwardRows) info.access = Access::Windowed;
+    return info;
 }
 
 auto Image::crop(Rect rect) && -> ImageResult<Image> {
-    if (! state_ || state_->failed) return Err(Error::InvalidState());
-    const auto view = state_->view;
-    if (! valid_rect(rect, view.width, view.height)) return Err(Error::InvalidRegion());
-    state_->view = { view.x + rect.x, view.y + rect.y, rect.width, rect.height };
-    return Ok(Image(rstd::exchange(state_, nullptr)));
+    if (! state_) return Err(Error::InvalidState());
+    const auto input = info();
+    if (! valid_rect(rect, input.width, input.height)) return Err(Error::InvalidRegion());
+    if (rect.width == input.width && rect.height == input.height)
+        return Ok(Image(rstd::exchange(state_, nullptr)));
+
+    const auto limits = state_->limits;
+    auto       region = rstd::move(*this).region();
+    if (region.is_err()) return Err(region.unwrap_err());
+    auto cropped = make_producer<CropProducer>(region.unwrap(), rect);
+    if (cropped.is_err()) return Err(cropped.unwrap_err());
+    return PipelineAccess::image(cropped.unwrap(), limits);
 }
 
 auto Image::resize(u32 width, u32 height) && -> ImageResult<Image> {
-    if (! state_ || state_->failed) return Err(Error::InvalidState());
+    if (! state_) return Err(Error::InvalidState());
     if (width == u32() || height == u32()) return Err(Error::InvalidRegion());
-    auto info = state_->info();
-    if (info.width == width && info.height == height)
+    const auto input = info();
+    if (input.width == width && input.height == height)
         return Ok(Image(rstd::exchange(state_, nullptr)));
 
-    info.width        = width;
-    info.height       = height;
-    info.access       = Access::ForwardRows;
     const auto limits = state_->limits;
-    auto       node   = Box<ImageState>::try_make(info, limits);
-    if (node.is_err()) return Err(Error::Allocation());
-    auto upstream = rstd::move(*this).region();
-    if (upstream.is_err()) return Err(upstream.unwrap_err());
-    auto resized = Resizer::make(upstream.unwrap(), width, height, limits.max_working_bytes);
+    auto       region = rstd::move(*this).region();
+    if (region.is_err()) return Err(region.unwrap_err());
+    auto resized = make_resize(region.unwrap(), width, height, limits);
     if (resized.is_err()) return Err(resized.unwrap_err());
-    auto image     = node.unwrap();
-    image->resizer = Some(resized.unwrap());
-    return Ok(Image(rstd::move(image).into_raw().as_raw_ptr()));
+    return PipelineAccess::image(resized.unwrap(), limits);
 }
 
 auto Image::thumbnail(u32 max_width, u32 max_height) && -> ImageResult<Image> {
-    if (! state_ || state_->failed) return Err(Error::InvalidState());
+    if (! state_) return Err(Error::InvalidState());
     if (max_width == u32() || max_height == u32()) return Err(Error::InvalidRegion());
-    const auto info = state_->info();
-    if (info.width <= max_width && info.height <= max_height)
-        return rstd::move(*this).resize(info.width, info.height);
+    const auto input = info();
+    if (input.width <= max_width && input.height <= max_height)
+        return Ok(Image(rstd::exchange(state_, nullptr)));
 
-    const auto width_product  = u64(info.width.to_primitive()) * u64(max_height.to_primitive());
-    const auto height_product = u64(info.height.to_primitive()) * u64(max_width.to_primitive());
+    const auto width_product  = u64(input.width.to_primitive()) * u64(max_height.to_primitive());
+    const auto height_product = u64(input.height.to_primitive()) * u64(max_width.to_primitive());
     auto       width          = max_width;
     auto       height         = max_height;
-    if (width_product >= height_product) {
-        height = rounded_dimension(height_product, u64(info.width.to_primitive()));
-    } else {
-        width = rounded_dimension(width_product, u64(info.height.to_primitive()));
-    }
+    if (width_product >= height_product)
+        height = rounded_dimension(height_product, u64(input.width.to_primitive()));
+    else
+        width = rounded_dimension(width_product, u64(input.height.to_primitive()));
 
-    if (state_->jpeg.is_some() && state_->source.access == Access::ForwardRows &&
-        state_->view.x == u32() && state_->view.y == u32() && info.width == state_->source.width &&
-        info.height == state_->source.height) {
-        const auto scale = jpeg_thumbnail_scale(info, width, height);
-        if (scale != lijpeg::Scale::Full) {
-            auto configured = state_->jpeg->set_scale(scale);
-            if (configured.is_err()) return Err(Error::Jpeg(configured.unwrap_err()));
-            const auto decoded          = state_->jpeg->output_info();
-            auto       input            = Image(rstd::exchange(state_, nullptr));
-            input.state_->source.width  = decoded.width;
-            input.state_->source.height = decoded.height;
-            input.state_->view.width    = decoded.width;
-            input.state_->view.height   = decoded.height;
-            return rstd::move(input).resize(width, height);
-        }
-    }
+    auto configured = state_->producer->shrink_on_load(width, height);
+    if (configured.is_err()) return Err(configured.unwrap_err());
     return rstd::move(*this).resize(width, height);
 }
 
 auto Image::tile_cache(TileOptions options) && -> ImageResult<Image> {
-    if (! state_ || state_->failed) return Err(Error::InvalidState());
+    if (! state_) return Err(Error::InvalidState());
     if (options.width == u32() || options.height == u32() || options.max_tiles == usize() ||
         options.max_bands == usize())
         return Err(Error::InvalidRegion());
 
     const auto limits = state_->limits;
-    auto       node   = Box<ImageState>::try_make(state_->info(), limits);
-    if (node.is_err()) return Err(Error::Allocation());
-    auto upstream = rstd::move(*this).region();
-    if (upstream.is_err()) return Err(upstream.unwrap_err());
-    auto cached = TileCache::make(upstream.unwrap(), options, limits.max_working_bytes);
-    if (cached.is_err()) return Err(cached.unwrap_err());
-    auto image           = node.unwrap();
-    image->tiles         = Some(cached.unwrap());
-    image->source.access = image->tiles->access();
-    return Ok(Image(rstd::move(image).into_raw().as_raw_ptr()));
+    const auto input  = info();
+    auto       region = raw_region(state_);
+    if (region.is_err()) return Err(region.unwrap_err());
+    auto cache = TileCache::make(region.unwrap(), options, limits.max_working_bytes);
+    if (cache.is_err()) return Err(cache.unwrap_err());
+    auto producer = make_producer<CacheProducer>(cache.unwrap(), input, false);
+    if (producer.is_err()) return Err(producer.unwrap_err());
+    return PipelineAccess::image(producer.unwrap(), limits);
 }
 
 auto Image::region() && -> ImageResult<Region> {
-    if (! state_ || state_->failed) return Err(Error::InvalidState());
-    return Ok(Region(rstd::exchange(state_, nullptr)));
+    if (! state_) return Err(Error::InvalidState());
+    const auto limit  = state_->limits.max_working_bytes;
+    auto       opened = raw_region(state_);
+    if (opened.is_err()) return Err(opened.unwrap_err());
+    auto       input = opened.unwrap();
+    const auto info  = input.info();
+    if (info.access != Access::ForwardRows) return Ok(rstd::move(input));
+
+    auto cache = TileCache::make_line_window(rstd::move(input), limit);
+    if (cache.is_err()) return Err(cache.unwrap_err());
+    auto producer = make_producer<CacheProducer>(cache.unwrap(), info, true);
+    if (producer.is_err()) return Err(producer.unwrap_err());
+    return PipelineAccess::region(producer.unwrap());
 }
 
 auto Region::info() const noexcept -> ImageInfo {
-    return state_ ? state_->info() : ImageInfo {};
+    return PipelineAccess::status(*this).image;
 }
 
 auto Region::resize_buffer_bytes() const noexcept -> usize {
-    if (! state_ || state_->resizer.is_none()) return usize();
-    return state_->resizer->buffer_bytes() +
-           (state_->row.is_some() ? state_->row->bytes().len() : usize());
+    return PipelineAccess::status(*this).resize_bytes;
 }
 
 auto Region::tile_buffer_bytes() const noexcept -> usize {
-    return state_ && state_->tiles.is_some() ? state_->tiles->buffer_bytes() : usize();
+    return PipelineAccess::status(*this).tile_bytes;
 }
 
 auto Region::first_available_row() const noexcept -> u32 {
-    return state_ ? state_->first_available_row() : u32();
+    return PipelineAccess::status(*this).first_row;
 }
 
 auto Region::tile_rect(u32 column, u32 row) const noexcept -> ImageResult<Rect> {
-    if (! state_ || state_->failed || state_->finished) return Err(Error::InvalidState());
-    if (state_->tiles.is_none()) return Err(Error::UnsupportedAccess());
-    const auto view    = state_->view;
-    const auto options = state_->tiles->options();
-    const auto x       = tile_span(view.x, view.width, options.width, column);
-    const auto y       = tile_span(view.y, view.height, options.height, row);
+    if (! state_ || state_->producer.is_none()) return Err(Error::InvalidState());
+    const auto status = state_->status();
+    const auto grid   = status.grid;
+    const auto x      = tile_span(grid.x_phase, status.image.width, grid.width, column);
+    const auto y      = tile_span(grid.y_phase, status.image.height, grid.height, row);
     if (x.is_none() || y.is_none()) return Err(Error::InvalidRegion());
     return Ok(Rect { x->start, y->start, x->length, y->length });
 }
 
 auto Region::prepare_to(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
-    if (! state_ || state_->failed || state_->finished) return Err(Error::InvalidState());
-    const auto view = state_->view;
-    if (! valid_rect(rect, view.width, view.height)) return Err(Error::InvalidRegion());
+    if (! state_ || state_->producer.is_none()) return Err(Error::InvalidState());
+    const auto status = state_->status();
+    if (! valid_rect(rect, status.image.width, status.image.height))
+        return Err(Error::InvalidRegion());
     if (destination.width != rect.width || destination.height != rect.height ||
-        destination.format != state_->source.pixel_format)
+        destination.format != status.image.pixel_format)
         return Err(Error::InvalidPixels());
     auto valid = destination.validate();
     if (valid.is_err()) return Err(pixel_error(valid.unwrap_err()));
-    if (state_->source.access == Access::ForwardRows &&
-        (rect.x != u32() || rect.width != view.width))
-        return Err(Error::UnsupportedAccess());
-    if (rect.y < state_->first_available_row()) return Err(Error::UnsupportedAccess());
-    rect.x += view.x;
-    rect.y += view.y;
-    auto result = state_->read_rect(rect, destination);
+    if (rect.y < status.first_row) return Err(Error::UnsupportedAccess());
+
+    auto result = (*state_->producer)->prepare(rect, destination);
     if (result.is_err()) {
         state_->failed = true;
-        state_->tiles  = None();
+        state_->release();
     }
     return result;
 }
 
 auto Region::finish() -> ImageResult<empty> {
     if (! state_ || state_->failed) return Err(Error::InvalidState());
-    if (state_->finished) return Ok(empty {});
-    auto done     = state_->finish_input();
-    state_->tiles = None();
-    if (done.is_err()) {
-        state_->failed = true;
-        return done;
-    }
-    state_->jpeg     = None();
-    state_->png      = None();
-    state_->row      = None();
-    state_->pixels   = None();
-    state_->resizer  = None();
-    state_->finished = true;
-    return Ok(empty {});
+    if (state_->producer.is_none()) return Ok(empty {});
+    auto done      = (*state_->producer)->finish();
+    state_->failed = done.is_err();
+    state_->release();
+    return done;
 }
 
 auto Image::materialize() && -> ImageResult<licolor::PixelBuffer> {
-    if (! state_ || state_->failed) return Err(Error::InvalidState());
-    const auto view = state_->view;
-    if (state_->tiles.is_none() && state_->source.access != Access::ForwardRows &&
-        view.x == u32() && view.y == u32() && view.width == state_->source.width &&
-        view.height == state_->source.height) {
-        auto ready = state_->load();
-        if (ready.is_err()) {
-            state_->failed = true;
-            return Err(ready.unwrap_err());
-        }
-        if (state_->pixels->bytes().len() > state_->limits.max_raster_bytes)
-            return Err(Error::LimitExceeded());
-        auto pixels = state_->pixels.take().unwrap();
+    if (! state_) return Err(Error::InvalidState());
+    const auto info  = this->info();
+    const auto limit = state_->limits.max_raster_bytes;
+    auto       owned = state_->producer->take_pixels(limit);
+    if (owned.is_err()) {
         destroy(rstd::exchange(state_, nullptr));
-        return Ok(rstd::move(pixels));
+        return Err(owned.unwrap_err());
     }
-    auto buffer = raster(
-        view.width, view.height, state_->source.pixel_format, state_->limits.max_raster_bytes);
+    auto pixels = owned.unwrap();
+    if (pixels.is_some()) {
+        destroy(rstd::exchange(state_, nullptr));
+        return Ok(pixels.unwrap());
+    }
+    auto buffer = raster(info.width, info.height, info.pixel_format, limit);
     if (buffer.is_err()) return Err(buffer.unwrap_err());
-    auto pixels   = buffer.unwrap();
-    auto region   = rstd::move(*this).region().unwrap();
-    auto prepared = region.prepare_to({ u32(), u32(), view.width, view.height }, pixels.view_mut());
+    auto opened = raw_region(state_);
+    if (opened.is_err()) return Err(opened.unwrap_err());
+    auto output   = buffer.unwrap();
+    auto region   = opened.unwrap();
+    auto prepared = region.prepare_to({ u32(), u32(), info.width, info.height }, output.view_mut());
     if (prepared.is_err()) return Err(prepared.unwrap_err());
     auto finished = region.finish();
     if (finished.is_err()) return Err(finished.unwrap_err());
-    return Ok(rstd::move(pixels));
+    return Ok(rstd::move(output));
 }
 
 auto Image::write_png(mut_ref<dyn<rstd::io::Write>> sink,
                       usize                         max_output_bytes) && -> ImageResult<empty> {
-    if (! state_ || state_->failed) return Err(Error::InvalidState());
-    const auto info = state_->info();
+    if (! state_) return Err(Error::InvalidState());
+    const auto info = this->info();
     if (info.pixel_format == licolor::PixelFormat::Cmyk8) return Err(Error::UnsupportedPixels());
     const auto working = state_->limits.max_working_bytes;
-    auto       buffer  = raster(info.width, u32(1), info.pixel_format, working);
+    const auto stride =
+        usize(info.width.to_primitive()).checked_mul(licolor::pixel_bytes(info.pixel_format));
+    if (stride.is_none() || *stride > working) return Err(Error::LimitExceeded());
+    const auto rows =
+        rstd::min(usize(info.height.to_primitive()), rstd::min(usize(8), working / *stride));
+    auto buffer = raster(info.width, u32(rows.to_primitive()), info.pixel_format, working);
     if (buffer.is_err()) return Err(buffer.unwrap_err());
-    auto row    = buffer.unwrap();
-    auto opened = lipng::RowEncoder::open(sink,
-                                          info.width,
-                                          info.height,
-                                          info.pixel_format,
-                                          { .max_output_bytes = max_output_bytes },
-                                          working);
-    if (opened.is_err()) return Err(Error::Png(opened.unwrap_err()));
-    auto encoder = opened.unwrap();
-    auto region  = rstd::move(*this).region().unwrap();
-    for (u32 y {}; y < info.height; ++y) {
-        auto ready = region.prepare_to({ u32(), y, info.width, u32(1) }, row.view_mut());
+    auto encoded = lipng::RowEncoder::open(sink,
+                                           info.width,
+                                           info.height,
+                                           info.pixel_format,
+                                           { .max_output_bytes = max_output_bytes },
+                                           working);
+    if (encoded.is_err()) return Err(Error::Png(encoded.unwrap_err()));
+    auto opened = raw_region(state_);
+    if (opened.is_err()) return Err(opened.unwrap_err());
+    auto strip   = buffer.unwrap();
+    auto region  = opened.unwrap();
+    auto encoder = encoded.unwrap();
+    for (u32 y {}; y < info.height;) {
+        const auto count = rstd::min(strip.height(), info.height - y);
+        auto       view  = strip.view_mut().subview(u32(), u32(), info.width, count);
+        if (view.is_err()) return Err(pixel_error(view.unwrap_err()));
+        auto ready = region.prepare_to({ u32(), y, info.width, count }, view.unwrap());
         if (ready.is_err()) return ready;
-        auto written = encoder.write_row(row.bytes());
-        if (written.is_err()) return Err(Error::Png(written.unwrap_err()));
+        for (u32 i {}; i < count; ++i) {
+            auto row = strip.view().row(i);
+            if (row.is_err()) return Err(pixel_error(row.unwrap_err()));
+            auto written = encoder.write_row(row.unwrap());
+            if (written.is_err()) return Err(Error::Png(written.unwrap_err()));
+        }
+        y += count;
     }
     auto done = region.finish();
     if (done.is_err()) return done;
-    auto encoded = encoder.finish();
-    if (encoded.is_err()) return Err(Error::Png(encoded.unwrap_err()));
+    auto finished = encoder.finish();
+    if (finished.is_err()) return Err(Error::Png(finished.unwrap_err()));
     return Ok(empty {});
 }
 } // namespace liimage

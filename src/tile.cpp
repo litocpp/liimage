@@ -56,7 +56,8 @@ struct TileCache::State {
 
     auto first_available_row() const noexcept -> u32 {
         if (! windowed) return u32();
-        const auto retained = u32(static_cast<rstd::uint32_t>(slots.len().to_primitive()));
+        const auto retained =
+            u32(rstd::min(usize(next_band.to_primitive()), capacity).to_primitive());
         return (next_band - retained) * slot_height;
     }
 
@@ -192,6 +193,20 @@ auto TileCache::make(Region input, TileOptions options, usize max_working_bytes)
     return Ok(TileCache(rstd::move(state.unwrap()).into_raw().as_raw_ptr()));
 }
 
+auto TileCache::make_line_window(Region input, usize max_working_bytes) -> ImageResult<TileCache> {
+    const auto info = input.info();
+    const auto stride =
+        usize(info.width.to_primitive()).checked_mul(licolor::pixel_bytes(info.pixel_format));
+    const auto metadata = usize(sizeof(TileSlot));
+    if (stride.is_none() || *stride == usize() || max_working_bytes <= metadata)
+        return Err(Error::LimitExceeded());
+    const auto rows = (max_working_bytes - metadata) / *stride;
+    if (rows == usize()) return Err(Error::LimitExceeded());
+    TileOptions options;
+    options.height = u32(rstd::min(rows, usize(8)).to_primitive());
+    return make(rstd::move(input), options, max_working_bytes);
+}
+
 auto TileCache::options() const noexcept -> TileOptions {
     return state_->options;
 }
@@ -207,6 +222,10 @@ auto TileCache::first_available_row() const noexcept -> u32 {
 auto TileCache::buffer_bytes() const noexcept -> usize {
     return state_->slots.capacity() * usize(sizeof(TileSlot)) +
            state_->slots.len() * state_->slot_bytes;
+}
+
+auto TileCache::resize_bytes() const noexcept -> usize {
+    return state_->input.resize_buffer_bytes();
 }
 
 auto TileCache::read(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {

@@ -206,7 +206,7 @@ TEST(ImageTiles, JpegRectanglesCrossMcuAndTileBoundaries) {
     auto opened                       = liimage::Image::open(jpeg.as_slice(), limits);
     ASSERT_TRUE(opened.is_ok());
     auto image = opened.unwrap();
-    ASSERT_TRUE(image.info().access == liimage::Access::ForwardRows);
+    ASSERT_TRUE(image.info().access == liimage::Access::Windowed);
     auto tiled =
         rstd::move(image).tile_cache({ .width = u32(4), .height = u32(3), .max_bands = usize(1) });
     ASSERT_TRUE(tiled.is_ok());
@@ -222,6 +222,21 @@ TEST(ImageTiles, JpegRectanglesCrossMcuAndTileBoundaries) {
     EXPECT_EQ(bottom.width, u32(1));
     EXPECT_EQ(bottom.height, u32(3));
     EXPECT_TRUE(region.finish().is_ok());
+
+    usize position {};
+    auto  streamed = liimage::Image::open(ByteReader { jpeg.as_slice(), &position }, limits);
+    ASSERT_TRUE(streamed.is_ok());
+    const auto header = position;
+    auto       window = streamed.unwrap().region().unwrap();
+    EXPECT_EQ(position, header);
+    ASSERT_TRUE(window.prepare_to({ u32(7), u32(7), u32(2), u32(2) }, output.view_mut()).is_ok());
+    EXPECT_EQ(output.bytes(), "\x80\x81\x82\x83"_bytes);
+    const auto end = position;
+    ASSERT_TRUE(window.prepare_to({ u32(7), u32(7), u32(2), u32(2) }, output.view_mut()).is_ok());
+    EXPECT_EQ(position, end);
+    EXPECT_EQ(output.bytes(), "\x80\x81\x82\x83"_bytes);
+    EXPECT_TRUE(window.finish().is_ok());
+    EXPECT_EQ(position, jpeg.len());
 }
 
 TEST(ImageTiles, ComposesWithCropResizeAndPngWriter) {
@@ -334,7 +349,24 @@ TEST(ImageTiles, PreservesMaterializeFallbackAndLateStreamErrors) {
     EXPECT_EQ(pending.tile_buffer_bytes(), usize());
 }
 
-TEST(ImageTiles, ValidatesOptionsAndRequiresATileNodeForGridQueries) {
+TEST(ImageTiles, ReleasesWindowWhenTheFirstBandFails) {
+    auto bytes   = gray_jpeg();
+    auto encoded = bytes.as_slice().subslice(usize(), bytes.len() - usize(6));
+    auto opened  = liimage::Image::open(encoded);
+    ASSERT_TRUE(opened.is_ok());
+    auto region = opened.unwrap().region().unwrap();
+    auto output = licolor::PixelBuffer::make(u32(1), u32(1), gray, usize(1)).unwrap();
+    auto read   = region.prepare_to({ u32(), u32(), u32(1), u32(1) }, output.view_mut());
+    ASSERT_TRUE(read.is_err());
+    EXPECT_TRUE(read.unwrap_err().is_Jpeg());
+    EXPECT_EQ(region.tile_buffer_bytes(), usize());
+    EXPECT_EQ(region.first_available_row(), u32(9));
+    auto done = region.finish();
+    ASSERT_TRUE(done.is_err());
+    EXPECT_TRUE(done.unwrap_err().is_InvalidState());
+}
+
+TEST(ImageTiles, ValidatesOptionsAndEnumeratesRegionsWithoutCaching) {
     const liimage::TileOptions invalid[] {
         { .width = u32() },
         { .height = u32() },
@@ -347,9 +379,17 @@ TEST(ImageTiles, ValidatesOptionsAndRequiresATileNodeForGridQueries) {
         ASSERT_TRUE(tiled.is_err());
         EXPECT_TRUE(tiled.unwrap_err().is_InvalidRegion());
     }
-    auto source = liimage::Image::from_pixels(gray_pixels(u32(3), u32(2))).unwrap();
+    auto source = liimage::Image::from_pixels(gray_pixels(u32(129), u32(130))).unwrap();
     auto plain  = rstd::move(source).region().unwrap();
-    auto tile   = plain.tile_rect(u32(), u32());
-    ASSERT_TRUE(tile.is_err());
-    EXPECT_TRUE(tile.unwrap_err().is_UnsupportedAccess());
+    auto tile   = plain.tile_rect(u32(1), u32(1));
+    ASSERT_TRUE(tile.is_ok());
+    const auto edge = tile.unwrap();
+    EXPECT_EQ(edge.x, u32(128));
+    EXPECT_EQ(edge.y, u32(128));
+    EXPECT_EQ(edge.width, u32(1));
+    EXPECT_EQ(edge.height, u32(2));
+    EXPECT_EQ(plain.tile_buffer_bytes(), usize());
+    auto missing = plain.tile_rect(u32(2), u32());
+    ASSERT_TRUE(missing.is_err());
+    EXPECT_TRUE(missing.unwrap_err().is_InvalidRegion());
 }

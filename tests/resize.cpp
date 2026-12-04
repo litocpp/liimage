@@ -26,7 +26,7 @@ auto gray_png(u32 height) -> Vec<u8> {
 }
 } // namespace
 
-TEST(ImageResize, FiltersPixelCentersAcrossCropsAndSkippedRows) {
+TEST(ImageResize, FiltersPixelCentersAcrossCropsAndRepeatedReads) {
     auto image = pixel_image(
         u32(3), u32(3), licolor::PixelFormat::Gray8, "\x07\x08\x09\x0a\x11\xa1\x0b\x57\xe7"_bytes);
     auto cropped = rstd::move(image).crop({ u32(1), u32(1), u32(2), u32(2) });
@@ -36,35 +36,91 @@ TEST(ImageResize, FiltersPixelCentersAcrossCropsAndSkippedRows) {
     auto right = rstd::move(scaled.unwrap()).crop({ u32(1), u32(), u32(2), u32(3) });
     ASSERT_TRUE(right.is_ok());
     auto region = rstd::move(right.unwrap()).region().unwrap();
-    EXPECT_TRUE(region.info().access == liimage::Access::ForwardRows);
+    EXPECT_TRUE(region.info().access == liimage::Access::Random);
     auto output =
         licolor::PixelBuffer::make(u32(2), u32(2), licolor::PixelFormat::Gray8, usize(4)).unwrap();
     const liimage::Rect rect { u32(), u32(1), u32(2), u32(2) };
     ASSERT_TRUE(region.prepare_to(rect, output.view_mut()).is_ok());
     EXPECT_EQ(output.bytes(), "\x7c\xd6\xa8\xff"_bytes);
-    auto overlap = region.prepare_to(rect, output.view_mut());
-    ASSERT_TRUE(overlap.is_err());
-    EXPECT_TRUE(overlap.unwrap_err().is_UnsupportedAccess());
+    ASSERT_TRUE(region.prepare_to(rect, output.view_mut()).is_ok());
+    EXPECT_EQ(output.bytes(), "\x7c\xd6\xa8\xff"_bytes);
     EXPECT_TRUE(region.finish().is_ok());
 }
 
-TEST(ImageResize, ReducesNonuniformStripsAcrossAccumulatorReuse) {
-    auto image =
-        pixel_image(u32(1),
-                    u32(17),
-                    licolor::PixelFormat::Gray8,
-                    "\x13\xc9\x04\xe6\x07\x2c\x5f\x12\x99\xf1\xc9\x0b\x0e\x68\x77\x59\x93"_bytes);
-    auto reduced = rstd::move(image).resize(u32(1), u32(9));
-    ASSERT_TRUE(reduced.is_ok());
-    auto region = rstd::move(reduced.unwrap()).region().unwrap();
-    auto output =
-        licolor::PixelBuffer::make(u32(1), u32(9), licolor::PixelFormat::Gray8, usize(9)).unwrap();
-    const auto first = output.view_mut().subview(u32(), u32(), u32(1), u32(6)).unwrap();
-    ASSERT_TRUE(region.prepare_to({ u32(), u32(), u32(1), u32(6) }, first).is_ok());
-    const auto last = output.view_mut().subview(u32(), u32(6), u32(1), u32(3)).unwrap();
-    ASSERT_TRUE(region.prepare_to({ u32(), u32(6), u32(1), u32(3) }, last).is_ok());
-    EXPECT_EQ(output.bytes(), "\x57\x7f\x42\x29\x98\xbb\x0d\x6d\x78"_bytes);
-    EXPECT_TRUE(region.finish().is_ok());
+TEST(ImageResize, PreparesNarrowRectanglesWithoutFullWidthScratch) {
+    liimage::Limits limits;
+    limits.max_working_bytes = usize(1024);
+    limits.max_raster_bytes  = usize();
+    auto pixels =
+        licolor::PixelBuffer::make(u32(2048), u32(40), licolor::PixelFormat::Gray8, usize(81920))
+            .unwrap();
+    auto bytes = pixels.bytes_mut();
+    for (usize i {}; i < bytes.len(); ++i) {
+        const auto n = i.to_primitive();
+        bytes[i]     = u8((n * 17 + (n / 2048) * 23 + (n % 2048) / 7 * 19) % 251 + 1);
+    }
+    auto image = liimage::Image::from_pixels(rstd::move(pixels), limits).unwrap();
+    auto crop  = rstd::move(image).crop({ u32(11), u32(2), u32(2003), u32(32) });
+    ASSERT_TRUE(crop.is_ok());
+    auto resize = rstd::move(crop.unwrap()).resize(u32(2389), u32(41));
+    ASSERT_TRUE(resize.is_ok());
+    auto region = rstd::move(resize.unwrap()).region();
+    ASSERT_TRUE(region.is_ok());
+    auto evaluation = region.unwrap();
+    EXPECT_TRUE(evaluation.info().access == liimage::Access::Random);
+
+    array<u8, 27> storage;
+    for (usize i {}; i < usize(27); ++i) storage[i] = u8(0xa5);
+    const liimage::Rect edge { u32(2384), u32(38), u32(5), u32(3) };
+    auto                destination = licolor::PixelViewMut {
+        edge.width, edge.height, licolor::PixelFormat::Gray8, usize(9), storage.as_mut_slice()
+    };
+    // Reference bytes from a direct two-dimensional Lanczos3 sum.
+    const auto edge_pixels = "\x8d\x95\xb2\xda\xe3\xa5\xa5\xa5\xa5"
+                             "\x62\x70\x7a\x85\x92\xa5\xa5\xa5\xa5"
+                             "\x44\x50\x5e\x6e\x7a\xa5\xa5\xa5\xa5"_bytes;
+    ASSERT_TRUE(evaluation.prepare_to(edge, destination).is_ok());
+    EXPECT_EQ(storage.as_slice(), edge_pixels);
+    EXPECT_LE(evaluation.resize_buffer_bytes(), limits.max_working_bytes);
+
+    const liimage::Rect earlier { u32(200), u32(3), u32(7), u32(1) };
+    auto                earlier_pixels = licolor::PixelBuffer::make(
+                                             earlier.width, earlier.height, licolor::PixelFormat::Gray8, usize(7))
+                                             .unwrap();
+    ASSERT_TRUE(evaluation.prepare_to(earlier, earlier_pixels.view_mut()).is_ok());
+    EXPECT_EQ(earlier_pixels.bytes(), "\x30\x20\x34\x46\x73\x85\x8b"_bytes);
+    ASSERT_TRUE(evaluation.prepare_to(edge, destination).is_ok());
+    EXPECT_EQ(storage.as_slice(), edge_pixels);
+    EXPECT_TRUE(evaluation.finish().is_ok());
+}
+
+TEST(ImageResize, ReducesNonuniformStripsInBothEvaluationModes) {
+    const auto pixels =
+        "\x13\xc9\x04\xe6\x07\x2c\x5f\x12\x99\xf1\xc9\x0b\x0e\x68\x77\x59\x93"_bytes;
+    lipng::Image fixture;
+    fixture.header = {
+        u32(1), u32(17), lipng::ColorType::Grayscale, u8(8), lipng::Interlace::None
+    };
+    fixture.pixels.extend_from_slice(pixels);
+    auto encoded = lipng::encode(fixture).unwrap();
+    for (const bool stream : { false, true }) {
+        auto image   = stream ? liimage::Image::open(encoded.as_slice()).unwrap()
+                              : pixel_image(u32(1), u32(17), licolor::PixelFormat::Gray8, pixels);
+        auto reduced = rstd::move(image).resize(u32(1), u32(9));
+        ASSERT_TRUE(reduced.is_ok());
+        auto region = rstd::move(reduced.unwrap()).region().unwrap();
+        EXPECT_TRUE(region.info().access ==
+                    (stream ? liimage::Access::Windowed : liimage::Access::Random));
+        auto output =
+            licolor::PixelBuffer::make(u32(1), u32(9), licolor::PixelFormat::Gray8, usize(9))
+                .unwrap();
+        const auto first = output.view_mut().subview(u32(), u32(), u32(1), u32(6)).unwrap();
+        ASSERT_TRUE(region.prepare_to({ u32(), u32(), u32(1), u32(6) }, first).is_ok());
+        const auto last = output.view_mut().subview(u32(), u32(6), u32(1), u32(3)).unwrap();
+        ASSERT_TRUE(region.prepare_to({ u32(), u32(6), u32(1), u32(3) }, last).is_ok());
+        EXPECT_EQ(output.bytes(), "\x57\x7f\x42\x29\x98\xbb\x0d\x6d\x78"_bytes);
+        EXPECT_TRUE(region.finish().is_ok());
+    }
 }
 
 TEST(ImageResize, PremultipliesSixteenBitAlphaBeforeResampling) {
@@ -125,7 +181,7 @@ TEST(ImageResize, BoundsVerticalReductionBuffersForPngStrips) {
         auto opened = liimage::Image::open(bytes.as_slice(), limits);
         ASSERT_TRUE(opened.is_ok());
         auto image = opened.unwrap();
-        EXPECT_TRUE(image.info().access == liimage::Access::ForwardRows);
+        EXPECT_TRUE(image.info().access == liimage::Access::Windowed);
         auto scaled = rstd::move(image).resize(u32(3), u32(2));
         ASSERT_TRUE(scaled.is_ok());
         auto region = rstd::move(scaled.unwrap()).region().unwrap();
@@ -150,7 +206,12 @@ TEST(ImageResize, BoundsVerticalReductionBuffersForPngStrips) {
     auto bytes               = gray_png(u32(17));
     auto native              = lipng::to_pixels(lipng::decode(bytes.as_slice()).unwrap()).unwrap();
     auto memory              = liimage::Image::from_pixels(rstd::move(native), limits).unwrap();
-    auto limited             = rstd::move(memory).resize(u32(3), u32(2));
+    auto scaled              = rstd::move(memory).resize(u32(3), u32(2));
+    ASSERT_TRUE(scaled.is_ok());
+    auto region = rstd::move(scaled.unwrap()).region().unwrap();
+    auto output =
+        licolor::PixelBuffer::make(u32(3), u32(2), licolor::PixelFormat::Gray8, usize(6)).unwrap();
+    auto limited = region.prepare_to({ u32(), u32(), u32(3), u32(2) }, output.view_mut());
     ASSERT_TRUE(limited.is_err());
     EXPECT_TRUE(limited.unwrap_err().is_LimitExceeded());
 }
@@ -168,7 +229,7 @@ TEST(ImageResize, WritesResizedBaselineJpegAsPng) {
     auto opened                       = liimage::Image::open(jpeg.as_slice(), limits);
     ASSERT_TRUE(opened.is_ok());
     auto source = opened.unwrap();
-    EXPECT_TRUE(source.info().access == liimage::Access::ForwardRows);
+    EXPECT_TRUE(source.info().access == liimage::Access::Windowed);
     auto resized = rstd::move(source).thumbnail(u32(1), u32(5));
     ASSERT_TRUE(resized.is_ok());
     auto image = resized.unwrap();

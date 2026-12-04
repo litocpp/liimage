@@ -115,7 +115,7 @@ TEST(ImageRegions, ThumbnailUsesReducedJpegBandsWithinWorkingLimit) {
     auto thumb = opened.unwrap().thumbnail(rect.width, rect.height);
     ASSERT_TRUE(thumb.is_ok());
     auto region = thumb.unwrap().region().unwrap();
-    EXPECT_TRUE(region.info().access == liimage::Access::ForwardRows);
+    EXPECT_TRUE(region.info().access == liimage::Access::Windowed);
     ASSERT_TRUE(region.prepare_to(rect, output.view_mut()).is_ok());
     EXPECT_EQ(output.bytes(), "\x80\x80\x80\x80"_bytes);
     EXPECT_TRUE(region.finish().is_ok());
@@ -146,7 +146,7 @@ TEST(ImageRegions, ShortStreamCropsTallPngWithRowBuffers) {
     ASSERT_TRUE(opened.is_ok());
     EXPECT_LT(position, bytes.len());
     auto image = opened.unwrap();
-    EXPECT_TRUE(image.info().access == liimage::Access::ForwardRows);
+    EXPECT_TRUE(image.info().access == liimage::Access::Windowed);
     auto cropped = rstd::move(image).crop({ u32(3), u32(17), u32(11), u32(641) });
     ASSERT_TRUE(cropped.is_ok());
     auto        crop = cropped.unwrap();
@@ -305,7 +305,7 @@ TEST(ImageRegions, BaselineJpegCropsShortReadStripsWithoutMaterializing) {
     ASSERT_TRUE(opened.is_ok());
     EXPECT_LT(position, jpeg.len());
     auto image = opened.unwrap();
-    EXPECT_TRUE(image.info().access == liimage::Access::ForwardRows);
+    EXPECT_TRUE(image.info().access == liimage::Access::Windowed);
     auto cropped = rstd::move(image).crop({ u32(), u32(7), u32(1), u32(8) });
     ASSERT_TRUE(cropped.is_ok());
     ShortWriter writer;
@@ -332,7 +332,7 @@ TEST(ImageRegions, BaselineJpegCropsShortReadStripsWithoutMaterializing) {
 }
 
 TEST(ImageRegions, ValidatesRequestsAndWritesPaddedViews) {
-    auto input  = sample_png(u32(4), u32(5), lipng::Interlace::None);
+    auto input  = sample_png(u32(4), u32(25), lipng::Interlace::None);
     auto bytes  = lipng::encode(input).unwrap();
     auto opened = liimage::Image::open(bytes.as_slice());
     ASSERT_TRUE(opened.is_ok());
@@ -345,9 +345,7 @@ TEST(ImageRegions, ValidatesRequestsAndWritesPaddedViews) {
     ASSERT_TRUE(wrong_order.is_err());
     EXPECT_TRUE(wrong_order.unwrap_err().is_InvalidPixels());
     auto subview = view.subview(u32(), u32(), u32(3), u32(2)).unwrap();
-    auto partial = region.prepare_to({ u32(1), u32(), u32(3), u32(2) }, subview);
-    ASSERT_TRUE(partial.is_err());
-    EXPECT_TRUE(partial.unwrap_err().is_UnsupportedAccess());
+    ASSERT_TRUE(region.prepare_to({ u32(1), u32(), u32(3), u32(2) }, subview).is_ok());
     ASSERT_TRUE(region.prepare_to({ u32(), u32(2), u32(4), u32(2) }, view).is_ok());
     const auto stored = storage.as_slice();
     const auto source = input.pixels.as_slice();
@@ -357,6 +355,8 @@ TEST(ImageRegions, ValidatesRequestsAndWritesPaddedViews) {
               slice<u8>::from_raw_parts(source.as_raw_ptr() + 48, usize(16)));
     EXPECT_EQ(slice<u8>::from_raw_parts(stored.as_raw_ptr() + 16, usize(4)),
               "\x00\x00\x00\x00"_bytes);
+    ASSERT_TRUE(region.prepare_to({ u32(), u32(1), u32(4), u32(2) }, view).is_ok());
+    ASSERT_TRUE(region.prepare_to({ u32(), u32(22), u32(4), u32(2) }, view).is_ok());
     auto backwards = region.prepare_to({ u32(), u32(1), u32(4), u32(2) }, view);
     ASSERT_TRUE(backwards.is_err());
     EXPECT_TRUE(backwards.unwrap_err().is_UnsupportedAccess());

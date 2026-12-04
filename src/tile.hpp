@@ -1,7 +1,5 @@
 namespace liimage
 {
-auto copy_rows(licolor::PixelView input, licolor::PixelViewMut output) -> ImageResult<empty>;
-
 class TileCache {
     struct State;
     State* state_;
@@ -16,10 +14,12 @@ public:
 
     static auto make(Region input, TileOptions options, usize max_working_bytes)
         -> ImageResult<TileCache>;
+    static auto make_line_window(Region input, usize max_working_bytes) -> ImageResult<TileCache>;
     auto options() const noexcept -> TileOptions;
     auto access() const noexcept -> Access;
     auto first_available_row() const noexcept -> u32;
     auto buffer_bytes() const noexcept -> usize;
+    auto resize_bytes() const noexcept -> usize;
     auto read(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty>;
     auto finish() -> ImageResult<empty>;
 };

@@ -8,7 +8,7 @@ authors = ["hypengw <hypengwip@gmail.com>"]
 name = "liimage"
 module = "liimage"
 archive = "liimage"
-sources = ["src/lib.cppm", "src/lib.cpp", "src/resize.cpp", "src/tile.cpp"]
+sources = ["src/lib.cppm", "src/lib.cpp", "src/source.cpp", "src/resize.cpp", "src/tile.cpp"]
 
 [[test]]
 name = "liimage-tests"

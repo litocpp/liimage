@@ -224,3 +224,51 @@ TEST(GifAnimation, ProbesSignatureAndHonorsLimits) {
     ASSERT_TRUE(limited.is_err());
     EXPECT_TRUE(limited.unwrap_err().is_LimitExceeded());
 }
+
+TEST(GifAnimation, SessionsShareScratchBudgetAndReleaseItOnFailure) {
+    auto  measurement = rstd::alloc::BudgetAllocator<>::try_make(usize(128 * 1024)).unwrap();
+    usize idle {}, peak {};
+    {
+        auto allocator = rstd::alloc::SharedAllocator::make(measurement.clone());
+        auto animation =
+            liimage::Animation::open(partial_animation, {}, rstd::move(allocator)).unwrap();
+        idle = measurement.statistics().live_bytes;
+        ASSERT_TRUE(animation.next_frame().unwrap().is_some());
+        peak = measurement.statistics().peak_bytes;
+    }
+    ASSERT_GT(peak, idle + usize(16));
+    ASSERT_EQ(measurement.statistics().live_bytes, usize());
+
+    auto budget    = rstd::alloc::BudgetAllocator<>::try_make(peak + idle - usize(1)).unwrap();
+    auto allocator = rstd::alloc::SharedAllocator::make(budget.clone());
+    auto first     = liimage::Animation::open(partial_animation, {}, allocator.clone()).unwrap();
+    auto second    = liimage::Animation::open(partial_animation, {}, allocator.clone()).unwrap();
+    ASSERT_EQ(budget.statistics().live_bytes, idle + idle);
+
+    auto blocked = second.next_frame();
+    ASSERT_TRUE(blocked.is_err());
+    EXPECT_TRUE(blocked.unwrap_err().kind() == liimage::ErrorKind::Allocation);
+    EXPECT_EQ(budget.statistics().failures, usize(1));
+    EXPECT_EQ(budget.statistics().live_bytes, idle);
+    EXPECT_TRUE(first.next_frame().unwrap().is_some());
+}
+
+TEST(GifAnimation, OnlyRetainedFrameRemainsChargedAfterTrailer) {
+    auto budget    = rstd::alloc::BudgetAllocator<>::try_make(usize(128 * 1024)).unwrap();
+    auto allocator = rstd::alloc::SharedAllocator::make(budget.clone());
+    auto animation =
+        liimage::Animation::open(partial_animation, {}, rstd::move(allocator)).unwrap();
+    {
+        auto retained = animation.next_frame().unwrap().unwrap();
+        ASSERT_TRUE(animation.next_frame().unwrap().is_some());
+        ASSERT_TRUE(animation.next_frame().unwrap().is_some());
+        EXPECT_TRUE(animation.next_frame().unwrap().is_none());
+        EXPECT_EQ(animation.loop_count(), u32(3));
+        EXPECT_EQ(animation.info().width, u32(2));
+        EXPECT_EQ(budget.statistics().live_bytes, usize(16));
+        auto pixels = rstd::move(retained.image).materialize().unwrap();
+        EXPECT_EQ(pixels.bytes().len(), usize(16));
+        EXPECT_EQ(budget.statistics().live_bytes, usize(16));
+    }
+    EXPECT_EQ(budget.statistics().live_bytes, usize());
+}

@@ -14,7 +14,6 @@ namespace liimage
 {
 struct ImageState;
 struct RegionState;
-struct AnimationState;
 struct PipelineAccess;
 } // namespace liimage
 
@@ -196,8 +195,9 @@ struct AnimationFrame {
 };
 
 class Animation {
-    Option<Box<AnimationState>> state_;
-    explicit Animation(Box<AnimationState> state) noexcept;
+    Option<ligif::AnimationDecoder> decoder_;
+    Limits                          limits_;
+    explicit Animation(ligif::AnimationDecoder decoder, Limits limits) noexcept;
 
 public:
     Animation(Animation&&) noexcept;
@@ -205,16 +205,21 @@ public:
     ~Animation();
 
     // The slice must remain valid for the duration of decoding.
-    static auto open(slice<u8> bytes, Limits limits = {}) -> ImageResult<Animation>;
+    static auto open(slice<u8>                    bytes,
+                     Limits                       limits    = {},
+                     rstd::alloc::SharedAllocator allocator = {}) -> ImageResult<Animation>;
     // A reader supplies one GIF stream through its trailer.
-    static auto open(Box<dyn<rstd::io::Read>> input, Limits limits = {}) -> ImageResult<Animation>;
+    static auto open(Box<dyn<rstd::io::Read>>     input,
+                     Limits                       limits    = {},
+                     rstd::alloc::SharedAllocator allocator = {}) -> ImageResult<Animation>;
 
     template<typename R>
         requires rstd::Impled<R, rstd::io::Read>
-    static auto open(R input, Limits limits = {}) -> ImageResult<Animation> {
+    static auto open(R input, Limits limits = {}, rstd::alloc::SharedAllocator allocator = {})
+        -> ImageResult<Animation> {
         auto source = Box<dyn<rstd::io::Read>>::try_make(rstd::move(input));
         if (source.is_err()) return Err(Error::Allocation());
-        return open(source.unwrap(), limits);
+        return open(source.unwrap(), limits, rstd::move(allocator));
     }
 
     // Full canvas dimensions and the pixel format and access of each returned frame.

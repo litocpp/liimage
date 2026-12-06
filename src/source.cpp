@@ -1,6 +1,7 @@
 module liimage;
 
 using namespace rstd::prelude;
+using rstd::alloc::SharedAllocator;
 
 namespace liimage
 {
@@ -243,8 +244,9 @@ auto make_buffered_source(Box<dyn<rstd::io::Read>> input, Limits limits)
     return Ok(source.unwrap());
 }
 
-template<typename Decoder>
-auto open_prefixed_decoder(BufferedSource reader, Limits limits) -> ImageResult<Decoder> {
+template<typename Decoder, typename... Args>
+auto open_prefixed_decoder(BufferedSource reader, Limits limits, Args&&... args)
+    -> ImageResult<Decoder> {
     array<u8, 12> saved {};
     const auto    buffered = reader.buffer();
     const auto    count    = buffered.len();
@@ -252,7 +254,8 @@ auto open_prefixed_decoder(BufferedSource reader, Limits limits) -> ImageResult<
     auto opened = Decoder::open_with_prefix(rstd::move(reader).into_inner(),
                                             saved.as_slice().subslice(usize(), count),
                                             { limits.max_input_bytes, limits.max_raster_bytes },
-                                            limits.max_working_bytes);
+                                            limits.max_working_bytes,
+                                            rstd::forward<Args>(args)...);
     if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
     return Ok(opened.unwrap());
 }
@@ -267,30 +270,29 @@ auto open_materialized_source(BufferedSource reader, Format format, Limits limit
 }
 } // namespace
 
-struct AnimationState {
-    ligif::AnimationDecoder decoder;
-    Limits                  limits;
-
-    AnimationState(ligif::AnimationDecoder decoder, Limits limits)
-        : decoder(rstd::move(decoder)), limits(limits) {}
-};
-
-Animation::Animation(Box<AnimationState> state) noexcept: state_(Some(rstd::move(state))) {
+Animation::Animation(ligif::AnimationDecoder decoder, Limits limits) noexcept
+    : decoder_(Some(rstd::move(decoder))), limits_(limits) {
 }
-Animation::Animation(Animation&& other) noexcept: state_(other.state_.take()) {
+Animation::Animation(Animation&& other) noexcept
+    : decoder_(other.decoder_.take()), limits_(other.limits_) {
 }
 auto Animation::operator=(Animation&& other) noexcept -> Animation& {
-    if (this != &other) state_ = other.state_.take();
+    if (this != &other) {
+        decoder_ = other.decoder_.take();
+        limits_  = other.limits_;
+    }
     return *this;
 }
 Animation::~Animation() = default;
 
-auto Animation::open(slice<u8> bytes, Limits limits) -> ImageResult<Animation> {
+auto Animation::open(slice<u8> bytes, Limits limits, SharedAllocator allocator)
+    -> ImageResult<Animation> {
     if (bytes.len() > limits.max_input_bytes) return Err(Error::LimitExceeded());
-    return open(rstd::io::Cursor(bytes), limits);
+    return open(rstd::io::Cursor(bytes), limits, rstd::move(allocator));
 }
 
-auto Animation::open(Box<dyn<rstd::io::Read>> input, Limits limits) -> ImageResult<Animation> {
+auto Animation::open(Box<dyn<rstd::io::Read>> input, Limits limits, SharedAllocator allocator)
+    -> ImageResult<Animation> {
     const auto request = rstd::min(image_prefix_bytes, limits.max_input_bytes);
     if (request == usize()) return Err(Error::LimitExceeded());
     auto made = make_buffered_source(rstd::move(input), limits);
@@ -306,30 +308,29 @@ auto Animation::open(Box<dyn<rstd::io::Read>> input, Limits limits) -> ImageResu
     }
     if (! limits.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
 
-    auto opened = open_prefixed_decoder<ligif::StreamDecoder>(rstd::move(reader), limits);
+    auto opened = open_prefixed_decoder<ligif::StreamDecoder>(
+        rstd::move(reader), limits, rstd::move(allocator));
     if (opened.is_err()) return Err(opened.unwrap_err());
     auto decoder = opened.unwrap().into_animation();
     if (decoder.is_err()) return Err(source_error(decoder.unwrap_err()));
-    auto state = Box<AnimationState>::try_make(decoder.unwrap(), limits);
-    if (state.is_err()) return Err(Error::Allocation());
-    return Ok(Animation(state.unwrap()));
+    return Ok(Animation(decoder.unwrap(), limits));
 }
 
 auto Animation::info() const noexcept -> ImageInfo {
-    if (state_.is_none()) return {};
-    const auto header = (*state_)->decoder.info();
+    if (decoder_.is_none()) return {};
+    const auto header = decoder_->info();
     return { header.width, header.height, header.pixel_format(), Format::Gif, Access::Random };
 }
 
 auto Animation::loop_count() const noexcept -> u32 {
-    return state_.is_some() ? (*state_)->decoder.loop_count() : u32(1);
+    return decoder_.is_some() ? decoder_->loop_count() : u32(1);
 }
 
 auto Animation::next_frame() -> ImageResult<Option<AnimationFrame>> {
-    if (state_.is_none()) return Err(Error::InvalidState());
-    auto decoded = (*state_)->decoder.next_frame();
+    if (decoder_.is_none()) return Err(Error::InvalidState());
+    auto decoded = decoder_->next_frame();
     if (decoded.is_err()) {
-        state_ = None();
+        decoder_ = None();
         return Err(source_error(decoded.unwrap_err()));
     }
     auto frame = decoded.unwrap();
@@ -337,10 +338,9 @@ auto Animation::next_frame() -> ImageResult<Option<AnimationFrame>> {
 
     auto       decoded_frame = frame.unwrap();
     const auto metadata      = decoded_frame.info;
-    auto       image =
-        PipelineAccess::image(rstd::move(decoded_frame.pixels), Format::Gif, (*state_)->limits);
+    auto image = PipelineAccess::image(rstd::move(decoded_frame.pixels), Format::Gif, limits_);
     if (image.is_err()) {
-        state_ = None();
+        decoder_ = None();
         return Err(image.unwrap_err());
     }
     return Ok(Option<AnimationFrame>(

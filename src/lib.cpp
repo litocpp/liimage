@@ -1,3 +1,5 @@
+module;
+#include <rstd/enum.hpp>
 module liimage;
 
 using namespace rstd::prelude;
@@ -39,7 +41,77 @@ auto phase_at(u32 phase, u32 offset, u32 size) noexcept -> u32 {
                   u64(size.to_primitive()));
 }
 
+template<typename CodecError>
+auto codec_error_kind(const CodecError& error) noexcept -> ErrorKind {
+    if (error.is_LimitExceeded()) return ErrorKind::Limit;
+    if (error.is_Allocation()) return ErrorKind::Allocation;
+    if (error.is_Io()) return ErrorKind::Io;
+    if (error.is_InvalidData() || error.is_UnexpectedEof() || error.is_InvalidState())
+        return ErrorKind::InvalidInput;
+    if constexpr (requires { error.is_Unsupported(); })
+        if (error.is_Unsupported()) return ErrorKind::Unsupported;
+    if constexpr (requires { error.is_UnsupportedAnimation(); })
+        if (error.is_UnsupportedAnimation()) return ErrorKind::Unsupported;
+    if constexpr (requires { error.is_UnsupportedChunk(); })
+        if (error.is_UnsupportedChunk() || error.is_UnsupportedInterlace())
+            return ErrorKind::Unsupported;
+    if constexpr (requires { error.is_Codec(); })
+        if (error.is_Codec()) return codec_error_kind(error.as_Codec().cause);
+    return ErrorKind::Decode;
+}
+
 } // namespace
+
+auto Error::kind() const noexcept -> ErrorKind {
+    RSTD_MATCH(*this) {
+        RSTD_CASE(UnknownFormat) {
+            return ErrorKind::Unsupported;
+        }
+        RSTD_CASE(UnsupportedAccess) {
+            return ErrorKind::Unsupported;
+        }
+        RSTD_CASE(UnsupportedPixels) {
+            return ErrorKind::Unsupported;
+        }
+        RSTD_CASE(UnsupportedBmp) {
+            return ErrorKind::Unsupported;
+        }
+        RSTD_CASE(InvalidState) {
+            return ErrorKind::InvalidInput;
+        }
+        RSTD_CASE(InvalidRegion) {
+            return ErrorKind::InvalidInput;
+        }
+        RSTD_CASE(InvalidPixels) {
+            return ErrorKind::InvalidInput;
+        }
+        RSTD_CASE(InvalidBmp) {
+            return ErrorKind::InvalidInput;
+        }
+        RSTD_CASE(LimitExceeded) {
+            return ErrorKind::Limit;
+        }
+        RSTD_CASE(Allocation) {
+            return ErrorKind::Allocation;
+        }
+        RSTD_CASE(Io) {
+            return ErrorKind::Io;
+        }
+        RSTD_CASE(Png, cause) {
+            return codec_error_kind(cause);
+        }
+        RSTD_CASE(Jpeg, cause) {
+            return codec_error_kind(cause);
+        }
+        RSTD_CASE(Webp, cause) {
+            return codec_error_kind(cause);
+        }
+        RSTD_CASE(Gif, cause) {
+            return codec_error_kind(cause);
+        }
+    }
+    return ErrorKind::Decode;
+}
 
 auto pixel_error(licolor::PixelError error) -> Error {
     if (error == licolor::PixelError::LimitExceeded) return Error::LimitExceeded();
@@ -57,6 +129,13 @@ auto copy_rows(licolor::PixelView input, licolor::PixelViewMut output) -> ImageR
         rstd::slice_::copy_from_slice(to.unwrap(), from.unwrap());
     }
     return Ok(empty {});
+}
+
+auto raster_bytes(u32 width, u32 height, licolor::PixelFormat format) -> Option<usize> {
+    auto row = usize(width.to_primitive()).checked_mul(licolor::pixel_bytes(format));
+    return row.and_then([&](usize stride) {
+        return stride.checked_mul(usize(height.to_primitive()));
+    });
 }
 
 auto raster(u32 width, u32 height, licolor::PixelFormat format, usize limit)
@@ -427,6 +506,66 @@ auto Image::materialize() && -> ImageResult<licolor::PixelBuffer> {
     auto finished = region.finish();
     if (finished.is_err()) return Err(finished.unwrap_err());
     return Ok(rstd::move(output));
+}
+
+auto Image::materialize_rgba8() && -> ImageResult<licolor::PixelBuffer> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    auto           source = rstd::move(*this);
+    auto&          state  = source.state_;
+    const auto     info   = (*state)->producer->status().image;
+    constexpr auto rgba8  = licolor::PixelFormat::Rgba8;
+    if (info.pixel_format == licolor::PixelFormat::Cmyk8) return Err(Error::UnsupportedPixels());
+    const auto limits       = (*state)->limits;
+    const auto raster_limit = rstd::min(limits.max_raster_bytes, limits.max_working_bytes);
+    const auto output_bytes = raster_bytes(info.width, info.height, rgba8);
+    if (output_bytes.is_none() || *output_bytes > raster_limit) return Err(Error::LimitExceeded());
+
+    const bool rows           = info.access == Access::ForwardRows;
+    const bool convert        = info.pixel_format != rgba8;
+    const auto scratch_height = rows ? u32(1) : info.height;
+    auto       scratch_bytes  = usize();
+    if (convert) {
+        const auto scratch = raster_bytes(info.width, scratch_height, info.pixel_format);
+        if (scratch.is_none() || *scratch > limits.max_working_bytes - *output_bytes)
+            return Err(Error::LimitExceeded());
+        scratch_bytes = *scratch;
+    }
+    auto reserved =
+        (*state)->producer->reserve_working_bytes(rows ? *output_bytes + scratch_bytes : usize());
+    if (reserved.is_err()) return Err(reserved.unwrap_err());
+    if (! convert) return rstd::move(source).materialize();
+
+    if (! rows) {
+        auto native = rstd::move(source).materialize();
+        if (native.is_err()) return Err(native.unwrap_err());
+        auto result = raster(info.width, info.height, rgba8, raster_limit);
+        if (result.is_err()) return Err(result.unwrap_err());
+        auto pixels    = result.unwrap();
+        auto converted = licolor::convert_to_rgba8(native->view(), pixels.view_mut());
+        if (converted.is_err()) return Err(pixel_error(converted.unwrap_err()));
+        return Ok(rstd::move(pixels));
+    }
+
+    auto result = raster(info.width, info.height, rgba8, raster_limit);
+    if (result.is_err()) return Err(result.unwrap_err());
+    auto scratch = raster(info.width, u32(1), info.pixel_format, scratch_bytes);
+    if (scratch.is_err()) return Err(scratch.unwrap_err());
+    auto opened = open_region(state);
+    if (opened.is_err()) return Err(opened.unwrap_err());
+    auto pixels = result.unwrap();
+    auto row    = scratch.unwrap();
+    auto region = opened.unwrap();
+    for (u32 y {}; y < info.height; ++y) {
+        auto prepared = region.prepare_to({ u32(), y, info.width, u32(1) }, row.view_mut());
+        if (prepared.is_err()) return Err(prepared.unwrap_err());
+        auto output = pixels.view_mut().subview(u32(), y, info.width, u32(1));
+        if (output.is_err()) return Err(pixel_error(output.unwrap_err()));
+        auto converted = licolor::convert_to_rgba8(row.view(), output.unwrap());
+        if (converted.is_err()) return Err(pixel_error(converted.unwrap_err()));
+    }
+    auto finished = region.finish();
+    if (finished.is_err()) return Err(finished.unwrap_err());
+    return Ok(rstd::move(pixels));
 }
 
 auto Image::write_png(mut_ref<dyn<rstd::io::Write>> sink,

@@ -13,16 +13,22 @@ auto source_info(const lijpeg::StreamDecoder& decoder) noexcept -> ImageInfo {
              info.pixel_format(),
              Format::Jpeg,
              decoder.supports_rows() ? Access::ForwardRows : Access::Materialize,
-             info.cmyk_inverted };
+             info.cmyk_inverted,
+             { .has_icc_profile = info.has_icc_profile } };
 }
 
 auto source_info(const lipng::StreamDecoder& decoder) noexcept -> ImageInfo {
     const auto& info = decoder.info();
-    return { info.width,
-             info.height,
-             decoder.pixel_format(),
-             Format::Png,
-             info.interlace == lipng::Interlace::None ? Access::ForwardRows : Access::Materialize };
+    return { .width        = info.width,
+             .height       = info.height,
+             .pixel_format = decoder.pixel_format(),
+             .format       = Format::Png,
+             .access       = info.interlace == lipng::Interlace::None ? Access::ForwardRows
+                                                                      : Access::Materialize,
+             .metadata     = { info.srgb,
+                               info.has_icc_profile,
+                               info.has_gamma_or_chromaticities,
+                               info.animated } };
 }
 
 auto source_error(lijpeg::Error error) -> Error {
@@ -158,6 +164,23 @@ public:
         if (pixels_->bytes().len() > limit) return Err(Error::LimitExceeded());
         return Ok(pixels_.take());
     }
+
+    auto reserve_working_bytes(usize bytes) -> ImageResult<empty> {
+        if (decoder_.is_none()) return Ok(empty {});
+        if constexpr (rstd::mtp::same_as<Decoder, lipng::StreamDecoder>) {
+            if (info_.access == Access::Materialize) {
+                // The expanded raster is produced while the packed PNG pixels are still owned.
+                const auto expanded = raster_bytes(info_.width, info_.height, info_.pixel_format);
+                if (expanded.is_none()) return Err(Error::LimitExceeded());
+                const auto total = bytes.checked_add(*expanded);
+                if (total.is_none()) return Err(Error::LimitExceeded());
+                bytes = *total;
+            }
+        }
+        auto reserved = decoder_->reserve_working_bytes(bytes);
+        if (reserved.is_err()) return Err(source_error(reserved.unwrap_err()));
+        return Ok(empty {});
+    }
 };
 
 template<typename Decoder>
@@ -212,10 +235,10 @@ constexpr usize image_prefix_bytes(8), webp_prefix_bytes(12);
 
 auto make_buffered_source(Box<dyn<rstd::io::Read>> input, Limits limits)
     -> ImageResult<BufferedSource> {
-    auto source =
-        BufferedSource::try_make_in(rstd::move(input),
-                                    ::alloc::Global {},
-                                    rstd::min(rstd::io::DEFAULT_BUF_SIZE, limits.max_input_bytes));
+    const auto capacity = rstd::min(webp_prefix_bytes, limits.max_input_bytes);
+    if (limits.account_fixed_working_bytes && capacity > limits.max_working_bytes)
+        return Err(Error::LimitExceeded());
+    auto source = BufferedSource::try_make_in(rstd::move(input), ::alloc::Global {}, capacity);
     if (source.is_err()) return Err(Error::Allocation());
     return Ok(source.unwrap());
 }
@@ -338,6 +361,10 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
     if (peeked.is_err()) return Err(Error::Io(peeked.unwrap_err()));
     const auto prefix = peeked.unwrap();
 
+    const auto is_png  = lipng::matches_signature(prefix);
+    const auto is_jpeg = lijpeg::matches_signature(prefix);
+    if (limits.png_jpeg_only && ! is_png && ! is_jpeg) return Err(Error::UnknownFormat());
+
     if (matches_bmp_signature(prefix)) {
         array<u8, 8> saved {};
         const auto   count = prefix.len();
@@ -351,8 +378,7 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
         return open_materialized_source<ligif::StreamDecoder>(
             rstd::move(reader), Format::Gif, limits);
 
-    const auto is_png = lipng::matches_signature(prefix);
-    if (! is_png && ! lijpeg::matches_signature(prefix)) {
+    if (! is_png && ! is_jpeg) {
         const auto webp_request = rstd::min(webp_prefix_bytes, limits.max_input_bytes);
         auto       webp_peeked  = reader.peek_prefix(webp_request);
         if (webp_peeked.is_err()) return Err(Error::Io(webp_peeked.unwrap_err()));
@@ -367,6 +393,7 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
             rstd::move(reader), Format::Webp, limits);
     }
 
+    if (limits.account_fixed_working_bytes) limits.max_working_bytes -= reader.capacity();
     auto buffered = Box<dyn<rstd::io::Read>>::try_make(rstd::move(reader));
     if (buffered.is_err()) return Err(Error::Allocation());
     return open_codec_source(buffered.unwrap(), is_png ? Format::Png : Format::Jpeg, limits);
@@ -377,14 +404,22 @@ auto open_codec_source(Box<dyn<rstd::io::Read>> input, Format format, Limits lim
     if (format == Format::Png) {
         auto opened = lipng::StreamDecoder::open(
             rstd::move(input),
-            { limits.max_input_bytes, limits.max_png_image_bytes, limits.max_png_chunks },
+            { .max_input_bytes             = limits.max_input_bytes,
+              .max_image_bytes             = limits.max_png_image_bytes,
+              .max_chunks                  = limits.max_png_chunks,
+              .inspect_animation           = true,
+              .account_fixed_working_bytes = limits.account_fixed_working_bytes },
             limits.max_working_bytes);
         if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
         return make_producer<CodecSource<lipng::StreamDecoder>>(opened.unwrap(), limits);
     }
     auto opened = lijpeg::StreamDecoder::open(
         rstd::move(input),
-        { limits.max_input_bytes, limits.max_jpeg_coefficient_bytes, limits.max_raster_bytes },
+        { .max_input_bytes             = limits.max_input_bytes,
+          .max_coefficient_bytes       = limits.max_jpeg_coefficient_bytes,
+          .max_output_bytes            = limits.max_raster_bytes,
+          .require_eof                 = limits.require_jpeg_eof,
+          .account_fixed_working_bytes = limits.account_fixed_working_bytes },
         limits.max_working_bytes);
     if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
     return make_producer<CodecSource<lijpeg::StreamDecoder>>(opened.unwrap(), limits);

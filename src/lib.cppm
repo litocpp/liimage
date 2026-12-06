@@ -20,6 +20,16 @@ struct PipelineAccess;
 
 export namespace liimage
 {
+enum class ErrorKind
+{
+    InvalidInput,
+    Unsupported,
+    Limit,
+    Allocation,
+    Io,
+    Decode
+};
+
 class Error {
     RSTD_ENUM(Error,
               (UnknownFormat),
@@ -37,6 +47,9 @@ class Error {
               (UnsupportedBmp),
               (Webp, (liwebp::Error cause;)),
               (Gif, (ligif::Error cause;)))
+
+public:
+    auto kind() const noexcept -> ErrorKind;
 };
 
 template<typename T>
@@ -68,12 +81,18 @@ struct TileOptions {
     usize max_tiles { 16 }, max_bands { 2 };
 };
 
+// Flags collected from PNG chunks and JPEG application markers during opening.
+struct ImageMetadata {
+    bool srgb {}, has_icc_profile {}, has_gamma_or_chromaticities {}, animated {};
+};
+
 struct ImageInfo {
     u32                  width {}, height {};
     licolor::PixelFormat pixel_format  = licolor::PixelFormat::Gray8;
     Format               format        = Format::Memory;
     Access               access        = Access::Random;
     bool                 cmyk_inverted = false;
+    ImageMetadata        metadata {};
 };
 
 struct Limits {
@@ -85,6 +104,10 @@ struct Limits {
     usize max_jpeg_coefficient_bytes { 256 * 1024 * 1024 };
     usize max_png_chunks { 65536 };
     bool  allow_full_decode_fallback = true;
+    bool  require_jpeg_eof           = false;
+    bool  png_jpeg_only              = false;
+    // Charges fixed PNG and JPEG decoder allocations to the working limit.
+    bool account_fixed_working_bytes = false;
 };
 
 class Region {
@@ -152,6 +175,8 @@ public:
     auto tile_cache(TileOptions options = {}) && -> ImageResult<Image>;
     auto region() && -> ImageResult<Region>;
     auto materialize() && -> ImageResult<licolor::PixelBuffer>;
+    // Converts channel layout and bit depth, preserving straight alpha and color encoding.
+    auto materialize_rgba8() && -> ImageResult<licolor::PixelBuffer>;
 
     // On error the sink can contain an incomplete PNG.
     auto write_png(mut_ref<dyn<rstd::io::Write>> sink,

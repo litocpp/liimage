@@ -221,6 +221,50 @@ TEST(ImageRegions, MatchesIndexedAndSixteenBitPixels) {
     }
 }
 
+TEST(ImageRegions, Rgba8UsesTheOpenedPngMetadataAndPreservesStraightAlpha) {
+    for (auto interlace : { lipng::Interlace::None, lipng::Interlace::Adam7 }) {
+        lipng::Image input;
+        input.header = { u32(2), u32(1), lipng::ColorType::GrayscaleAlpha, u8(16), interlace };
+        input.pixels.extend_from_slice("\x12\xff\x00\x42\x91\x11\x7f\xff"_bytes);
+        lipng::Chunk srgb { { u8('s'), u8('R'), u8('G'), u8('B') },
+                            {},
+                            lipng::ChunkLocation::BeforePalette };
+        srgb.data.push(u8());
+        input.ancillary.push(rstd::move(srgb));
+        auto encoded = lipng::encode(input);
+        ASSERT_TRUE(encoded.is_ok());
+        auto bytes  = encoded.unwrap();
+        auto opened = liimage::Image::open(bytes.as_slice());
+        ASSERT_TRUE(opened.is_ok());
+        auto image = opened.unwrap();
+        EXPECT_TRUE(image.info().metadata.srgb);
+        auto converted = rstd::move(image).materialize_rgba8();
+        ASSERT_TRUE(converted.is_ok());
+        EXPECT_TRUE(converted->format() == licolor::PixelFormat::Rgba8);
+        EXPECT_EQ(converted->stride(), usize(8));
+        EXPECT_EQ(converted->bytes(), "\x12\x12\x12\x00\x91\x91\x91\x7f"_bytes);
+    }
+}
+
+TEST(ImageRegions, Rgba8EnforcesCombinedProgressiveJpegWorkingBytes) {
+    auto bytes  = vertical_jpeg(true);
+    auto opened = liimage::Image::open(bytes.as_slice());
+    ASSERT_TRUE(opened.is_ok());
+    auto converted = opened.unwrap().materialize_rgba8();
+    ASSERT_TRUE(converted.is_ok());
+    EXPECT_EQ(converted->stride(), usize(4));
+    EXPECT_EQ(converted->bytes().len(), usize(68));
+    EXPECT_EQ(converted->bytes().subslice(usize(), usize(4)), "\x80\x80\x80\xff"_bytes);
+
+    liimage::Limits limits;
+    limits.max_working_bytes = usize(256);
+    auto bounded             = liimage::Image::open(bytes.as_slice(), limits);
+    ASSERT_TRUE(bounded.is_ok());
+    auto rejected = bounded.unwrap().materialize_rgba8();
+    ASSERT_TRUE(rejected.is_err());
+    EXPECT_TRUE(rejected.unwrap_err().kind() == liimage::ErrorKind::Limit);
+}
+
 TEST(ImageRegions, FinishingChecksLateChecksumAndWriterErrors) {
     auto no_sink = lipng::RowEncoder::open({}, u32(1), u32(1), licolor::PixelFormat::Gray8);
     ASSERT_TRUE(no_sink.is_err());

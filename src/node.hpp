@@ -31,10 +31,18 @@ struct RegionProducer {
         auto take_pixels(usize limit) -> ImageResult<Option<licolor::PixelBuffer>> {
             return rstd::trait_call<4>(this, limit);
         }
+        auto reserve_working_bytes(usize bytes) -> ImageResult<empty> {
+            return rstd::trait_call<5>(this, bytes);
+        }
     };
 
     template<typename T>
-    using Funcs = rstd::TraitFuncs<&T::status, &T::prepare, &T::finish, &T::shrink_on_load, &T::take_pixels>;
+    using Funcs = rstd::TraitFuncs<&T::status,
+                                   &T::prepare,
+                                   &T::finish,
+                                   &T::shrink_on_load,
+                                   &T::take_pixels,
+                                   &T::reserve_working_bytes>;
 };
 
 using Producer = Box<dyn<RegionProducer>>;
@@ -44,6 +52,7 @@ struct ProducerDefaults {
     auto take_pixels(usize) -> ImageResult<Option<licolor::PixelBuffer>> {
         return Ok(Option<licolor::PixelBuffer>());
     }
+    auto reserve_working_bytes(usize) -> ImageResult<empty> { return Ok(empty {}); }
 };
 
 template<typename T, typename... Args>
@@ -68,6 +77,7 @@ auto matches_bmp_signature(slice<u8> prefix) noexcept -> bool;
 auto open_bmp(Box<dyn<rstd::io::Read>> input, slice<u8> prefix,
               Option<rstd::io::ReadRange> range, Limits limits) -> ImageResult<Producer>;
 auto pixel_error(licolor::PixelError error) -> Error;
+auto raster_bytes(u32 width, u32 height, licolor::PixelFormat format) -> Option<usize>;
 auto raster(u32 width, u32 height, licolor::PixelFormat format, usize limit)
     -> ImageResult<licolor::PixelBuffer>;
 auto copy_rows(licolor::PixelView input, licolor::PixelViewMut output) -> ImageResult<empty>;

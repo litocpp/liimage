@@ -264,10 +264,14 @@ TEST(GifAnimation, SessionsShareScratchBudgetAndReleaseItOnFailure) {
 }
 
 TEST(GifAnimation, OnlyRetainedFrameRemainsChargedAfterTrailer) {
-    auto budget    = rstd::alloc::BudgetAllocator<>::try_make(usize(128 * 1024)).unwrap();
-    auto allocator = rstd::alloc::SharedAllocator::make(budget.clone());
+    using rstd::alloc::BudgetAllocator;
+    using rstd::alloc::SharedAllocator;
+    auto work = BudgetAllocator<>::try_make(usize(128 * 1024)).unwrap();
+    auto output = BudgetAllocator<>::try_make(usize(4096)).unwrap();
     auto animation =
-        liimage::Animation::open(partial_animation, {}, rstd::move(allocator)).unwrap();
+        liimage::Animation::open(partial_animation, {},
+                                 { SharedAllocator::make(work.clone()), SharedAllocator::make(output.clone()) })
+            .unwrap();
     {
         auto retained = animation.next_frame().unwrap().unwrap();
         ASSERT_TRUE(animation.next_frame().unwrap().is_some());
@@ -275,10 +279,11 @@ TEST(GifAnimation, OnlyRetainedFrameRemainsChargedAfterTrailer) {
         EXPECT_TRUE(animation.next_frame().unwrap().is_none());
         EXPECT_EQ(animation.loop_count(), u32(3));
         EXPECT_EQ(animation.info().width, u32(2));
-        EXPECT_EQ(budget.statistics().live_bytes, usize(16));
+        EXPECT_EQ(output.statistics().live_bytes, usize(16));
         auto pixels = rstd::move(retained.image).materialize().unwrap();
         EXPECT_EQ(pixels.bytes().len(), usize(16));
-        EXPECT_EQ(budget.statistics().live_bytes, usize(16));
+        EXPECT_EQ(work.statistics().live_bytes, usize());
+        EXPECT_EQ(output.statistics().live_bytes, usize(16));
     }
-    EXPECT_EQ(budget.statistics().live_bytes, usize());
+    EXPECT_EQ(output.statistics().live_bytes, usize());
 }

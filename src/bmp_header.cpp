@@ -87,7 +87,7 @@ auto set_extent(Bitmap& bmp, u64 declared, unsigned compressed_size, u64 limit)
 }
 
 auto read_palette(Bitmap&             bmp,
-                  Box<dyn<io::Read>>& reader,
+                  Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& reader,
                   u64&                position,
                   unsigned            declared_colors,
                   bool                core,
@@ -117,7 +117,7 @@ auto read_palette(Bitmap&             bmp,
 }
 
 auto read_masks(Bitmap&             bmp,
-                Box<dyn<io::Read>>& reader,
+                Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& reader,
                 u64&                position,
                 slice<u8>           data,
                 unsigned            dib_size,
@@ -171,7 +171,7 @@ auto read_masks(Bitmap&             bmp,
 }
 } // namespace
 
-auto read_bitmap(Box<dyn<io::Read>>& reader, slice<u8> prefix, u64 limit, u64& position)
+auto read_bitmap(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& reader, slice<u8> prefix, u64 limit, u64& position)
     -> ImageResult<Bitmap> {
     constexpr usize fixed_prefix(18);
     if (limit < u64(fixed_prefix.to_primitive())) return Err(Error::LimitExceeded());

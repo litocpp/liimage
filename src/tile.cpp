@@ -35,7 +35,8 @@ struct TileCache::State {
     bool          windowed;
     u32           slot_width, slot_height;
     usize         slot_bytes, capacity;
-    Vec<TileSlot> slots;
+    SharedAllocator working;
+    ::alloc::vec::Vec<TileSlot, SharedAllocator> slots;
     u32           next_band {};
 
     State(Region      input,
@@ -44,7 +45,8 @@ struct TileCache::State {
           u32         slot_width,
           u32         slot_height,
           usize       slot_bytes,
-          usize       capacity)
+          usize       capacity,
+          SharedAllocator working)
         : input(rstd::move(input)),
           image(this->input.info()),
           options(options),
@@ -52,7 +54,9 @@ struct TileCache::State {
           slot_width(slot_width),
           slot_height(slot_height),
           slot_bytes(slot_bytes),
-          capacity(capacity) {}
+          capacity(capacity),
+          working(rstd::move(working)),
+          slots(this->working.clone()) {}
 
     auto first_available_row() const noexcept -> u32 {
         if (! windowed) return u32();
@@ -77,7 +81,7 @@ struct TileCache::State {
                 return Err(Error::Allocation());
             }
         }
-        auto pixels = raster(slot_width, slot_height, image.pixel_format, slot_bytes);
+        auto pixels = raster(slot_width, slot_height, image.pixel_format, slot_bytes, working);
         if (pixels.is_err()) return Err(pixels.unwrap_err());
         slots.push(TileSlot { u32(), u32(), pixels.unwrap() });
         return Ok(empty {});
@@ -148,13 +152,13 @@ struct TileCache::State {
     }
 };
 
-TileCache::TileCache(Box<State> state) noexcept: state_(rstd::move(state)) {
+TileCache::TileCache(Box<State, SharedAllocator> state) noexcept: state_(rstd::move(state)) {
 }
 TileCache::TileCache(TileCache&& other) noexcept                    = default;
 auto TileCache::operator=(TileCache&& other) noexcept -> TileCache& = default;
 TileCache::~TileCache()                                             = default;
 
-auto TileCache::make(Region input, TileOptions options, usize max_working_bytes)
+auto TileCache::make(Region input, TileOptions options, usize max_working_bytes, const SharedAllocator& working)
     -> ImageResult<TileCache> {
     const auto info     = input.info();
     const auto windowed = info.access == Access::ForwardRows || info.access == Access::Windowed;
@@ -172,13 +176,15 @@ auto TileCache::make(Region input, TileOptions options, usize max_working_bytes)
     const auto capacity =
         rstd::min(rstd::min(grid, windowed ? options.max_bands : options.max_tiles),
                   max_working_bytes / *slot);
-    auto state = Box<State>::try_make(
-        rstd::move(input), options, windowed, width, height, *pixels, capacity);
+    auto state = Box<State, SharedAllocator>::try_make_in(
+        working.clone(), rstd::move(input), options, windowed, width, height, *pixels, capacity,
+        working.clone());
     if (state.is_err()) return Err(Error::Allocation());
     return Ok(TileCache(state.unwrap()));
 }
 
-auto TileCache::make_line_window(Region input, usize max_working_bytes) -> ImageResult<TileCache> {
+auto TileCache::make_line_window(Region input, usize max_working_bytes, const SharedAllocator& working)
+    -> ImageResult<TileCache> {
     const auto info = input.info();
     const auto stride =
         usize(info.width.to_primitive()).checked_mul(licolor::pixel_bytes(info.pixel_format));
@@ -189,7 +195,7 @@ auto TileCache::make_line_window(Region input, usize max_working_bytes) -> Image
     if (rows == usize()) return Err(Error::LimitExceeded());
     TileOptions options;
     options.height = u32(rstd::min(rows, usize(8)).to_primitive());
-    return make(rstd::move(input), options, max_working_bytes);
+    return make(rstd::move(input), options, max_working_bytes, working);
 }
 
 auto TileCache::options() const noexcept -> TileOptions {

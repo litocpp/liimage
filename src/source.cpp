@@ -48,16 +48,18 @@ auto source_error(ligif::Error error) -> Error {
     return Error::Gif(rstd::move(error));
 }
 
-auto decode_pixels(lijpeg::StreamDecoder decoder, usize) -> ImageResult<licolor::PixelBuffer> {
-    auto decoded = rstd::move(decoder).decode();
+auto decode_pixels(lijpeg::StreamDecoder decoder, usize, const SharedAllocator& pixels)
+    -> ImageResult<licolor::PixelBuffer> {
+    auto decoded = rstd::move(decoder).decode(pixels.clone());
     if (decoded.is_err()) return Err(source_error(decoded.unwrap_err()));
     return Ok(rstd::move(decoded.unwrap().pixels));
 }
 
-auto decode_pixels(lipng::StreamDecoder decoder, usize limit) -> ImageResult<licolor::PixelBuffer> {
+auto decode_pixels(lipng::StreamDecoder decoder, usize limit, const SharedAllocator& pixels)
+    -> ImageResult<licolor::PixelBuffer> {
     auto decoded = rstd::move(decoder).decode();
     if (decoded.is_err()) return Err(source_error(decoded.unwrap_err()));
-    auto expanded = lipng::to_pixels(decoded.unwrap(), limit);
+    auto expanded = lipng::to_pixels(decoded.unwrap(), limit, pixels.clone());
     if (expanded.is_err()) return Err(source_error(expanded.unwrap_err()));
     return Ok(expanded.unwrap());
 }
@@ -88,15 +90,16 @@ template<typename Decoder>
 class CodecSource : public ProducerDefaults {
     ImageInfo                    info_;
     Limits                       limits_;
+    SharedAllocator              working_;
     Option<Decoder>              decoder_;
     Option<licolor::PixelBuffer> pixels_;
     Option<licolor::PixelBuffer> discard_;
     u32                          next_row_ {};
 
-    auto load_pixels() -> ImageResult<empty> {
+    auto load_pixels(const SharedAllocator& output) -> ImageResult<empty> {
         if (pixels_.is_some()) return Ok(empty {});
         if (! limits_.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
-        auto loaded = decode_pixels(decoder_.take().unwrap(), limits_.max_raster_bytes);
+        auto loaded = decode_pixels(decoder_.take().unwrap(), limits_.max_raster_bytes, output);
         if (loaded.is_err()) return Err(loaded.unwrap_err());
         pixels_      = Some(loaded.unwrap());
         info_.access = Access::Random;
@@ -114,7 +117,7 @@ class CodecSource : public ProducerDefaults {
         if (rect.x != u32() || rect.width != info_.width || rect.y < next_row_)
             return Err(Error::UnsupportedAccess());
         if (next_row_ < rect.y && discard_.is_none()) {
-            auto made = raster(info_.width, u32(1), info_.pixel_format, limits_.max_working_bytes);
+            auto made = raster(info_.width, u32(1), info_.pixel_format, limits_.max_working_bytes, working_);
             if (made.is_err()) return Err(made.unwrap_err());
             discard_ = Some(made.unwrap());
         }
@@ -132,14 +135,15 @@ class CodecSource : public ProducerDefaults {
     }
 
 public:
-    explicit CodecSource(Decoder decoder, Limits limits)
-        : info_(source_info(decoder)), limits_(limits), decoder_(Some(rstd::move(decoder))) {}
+    explicit CodecSource(Decoder decoder, Limits limits, SharedAllocator working)
+        : info_(source_info(decoder)), limits_(limits), working_(rstd::move(working)),
+          decoder_(Some(rstd::move(decoder))) {}
 
     auto status() const -> ProducerStatus { return { .image = info_, .first_row = next_row_ }; }
 
     auto prepare(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
         if (info_.access == Access::ForwardRows) return prepare_rows(rect, destination);
-        auto ready = load_pixels();
+        auto ready = load_pixels(working_);
         if (ready.is_err()) return ready;
         auto part = pixels_->view().subview(rect.x, rect.y, rect.width, rect.height);
         if (part.is_err()) return Err(pixel_error(part.unwrap_err()));
@@ -147,7 +151,7 @@ public:
     }
 
     auto finish() -> ImageResult<empty> {
-        if (info_.access != Access::ForwardRows) return load_pixels();
+        if (info_.access != Access::ForwardRows) return load_pixels(working_);
         auto finished = decoder_->finish();
         if (finished.is_err()) return Err(source_error(finished.unwrap_err()));
         return Ok(empty {});
@@ -158,9 +162,9 @@ public:
         return configure_thumbnail(*decoder_, info_, width, height);
     }
 
-    auto take_pixels(usize limit) -> ImageResult<Option<licolor::PixelBuffer>> {
+    auto take_pixels(usize limit, const SharedAllocator& output) -> ImageResult<Option<licolor::PixelBuffer>> {
         if (info_.access == Access::ForwardRows) return Ok(Option<licolor::PixelBuffer> {});
-        auto ready = load_pixels();
+        auto ready = load_pixels(output);
         if (ready.is_err()) return Err(ready.unwrap_err());
         if (pixels_->bytes().len() > limit) return Err(Error::LimitExceeded());
         return Ok(pixels_.take());
@@ -188,13 +192,14 @@ template<typename Decoder>
 class MaterializedSource : public ProducerDefaults {
     ImageInfo                    info_;
     bool                         allow_materialize_;
+    SharedAllocator              working_;
     Option<Decoder>              decoder_;
     Option<licolor::PixelBuffer> pixels_;
 
-    auto load_pixels() -> ImageResult<empty> {
+    auto load_pixels(const SharedAllocator& output) -> ImageResult<empty> {
         if (pixels_.is_some()) return Ok(empty {});
         if (! allow_materialize_) return Err(Error::UnsupportedAccess());
-        auto decoded = decoder_.take().unwrap().decode();
+        auto decoded = decoder_.take().unwrap().decode(output.clone());
         if (decoded.is_err()) return Err(source_error(decoded.unwrap_err()));
         pixels_      = Some(rstd::move(decoded.unwrap().pixels));
         info_.access = Access::Random;
@@ -202,44 +207,45 @@ class MaterializedSource : public ProducerDefaults {
     }
 
 public:
-    MaterializedSource(Decoder decoder, Format format, bool allow_materialize)
+    MaterializedSource(Decoder decoder, Format format, bool allow_materialize, SharedAllocator working)
         : info_ { decoder.info().width,
                   decoder.info().height,
                   decoder.info().pixel_format(),
                   format,
                   Access::Materialize },
           allow_materialize_(allow_materialize),
+          working_(rstd::move(working)),
           decoder_(Some(rstd::move(decoder))) {}
 
     auto status() const -> ProducerStatus { return { .image = info_ }; }
 
     auto prepare(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
-        auto ready = load_pixels();
+        auto ready = load_pixels(working_);
         if (ready.is_err()) return ready;
         auto part = pixels_->view().subview(rect.x, rect.y, rect.width, rect.height);
         if (part.is_err()) return Err(pixel_error(part.unwrap_err()));
         return copy_rows(part.unwrap(), destination);
     }
 
-    auto finish() -> ImageResult<empty> { return load_pixels(); }
+    auto finish() -> ImageResult<empty> { return load_pixels(working_); }
 
-    auto take_pixels(usize limit) -> ImageResult<Option<licolor::PixelBuffer>> {
-        auto ready = load_pixels();
+    auto take_pixels(usize limit, const SharedAllocator& output) -> ImageResult<Option<licolor::PixelBuffer>> {
+        auto ready = load_pixels(output);
         if (ready.is_err()) return Err(ready.unwrap_err());
         if (pixels_->bytes().len() > limit) return Err(Error::LimitExceeded());
         return Ok(pixels_.take());
     }
 };
 
-using BufferedSource = rstd::io::BufReader<Box<dyn<rstd::io::Read>>>;
+using BufferedSource = rstd::io::BufReader<Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>, SharedAllocator>;
 constexpr usize image_prefix_bytes(8), webp_prefix_bytes(12);
 
-auto make_buffered_source(Box<dyn<rstd::io::Read>> input, Limits limits)
+auto make_buffered_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits, const SharedAllocator& working)
     -> ImageResult<BufferedSource> {
     const auto capacity = rstd::min(webp_prefix_bytes, limits.max_input_bytes);
     if (limits.account_fixed_working_bytes && capacity > limits.max_working_bytes)
         return Err(Error::LimitExceeded());
-    auto source = BufferedSource::try_make_in(rstd::move(input), ::alloc::Global {}, capacity);
+    auto source = BufferedSource::try_make_in(rstd::move(input), working.clone(), capacity);
     if (source.is_err()) return Err(Error::Allocation());
     return Ok(source.unwrap());
 }
@@ -261,41 +267,42 @@ auto open_prefixed_decoder(BufferedSource reader, Limits limits, Args&&... args)
 }
 
 template<typename Decoder>
-auto open_materialized_source(BufferedSource reader, Format format, Limits limits)
+auto open_materialized_source(BufferedSource reader, Format format, Limits limits, const SharedAllocator& working)
     -> ImageResult<Producer> {
-    auto opened = open_prefixed_decoder<Decoder>(rstd::move(reader), limits);
+    auto opened = open_prefixed_decoder<Decoder>(rstd::move(reader), limits, working.clone());
     if (opened.is_err()) return Err(opened.unwrap_err());
     return make_producer<MaterializedSource<Decoder>>(
-        opened.unwrap(), format, limits.allow_full_decode_fallback);
+        working, opened.unwrap(), format, limits.allow_full_decode_fallback, working.clone());
 }
 } // namespace
 
-Animation::Animation(ligif::AnimationDecoder decoder, Limits limits) noexcept
-    : decoder_(Some(rstd::move(decoder))), limits_(limits) {
+Animation::Animation(ligif::AnimationDecoder decoder, Limits limits, DecodeAllocators allocators) noexcept
+    : decoder_(Some(rstd::move(decoder))), limits_(limits), allocators_(rstd::move(allocators)) {
 }
 Animation::Animation(Animation&& other) noexcept
-    : decoder_(other.decoder_.take()), limits_(other.limits_) {
+    : decoder_(other.decoder_.take()), limits_(other.limits_), allocators_(rstd::move(other.allocators_)) {
 }
 auto Animation::operator=(Animation&& other) noexcept -> Animation& {
     if (this != &other) {
         decoder_ = other.decoder_.take();
         limits_  = other.limits_;
+        allocators_ = rstd::move(other.allocators_);
     }
     return *this;
 }
 Animation::~Animation() = default;
 
-auto Animation::open(slice<u8> bytes, Limits limits, SharedAllocator allocator)
+auto Animation::open(slice<u8> bytes, Limits limits, DecodeAllocators allocators)
     -> ImageResult<Animation> {
     if (bytes.len() > limits.max_input_bytes) return Err(Error::LimitExceeded());
-    return open(rstd::io::Cursor(bytes), limits, rstd::move(allocator));
+    return open(rstd::io::Cursor(bytes), limits, rstd::move(allocators));
 }
 
-auto Animation::open(Box<dyn<rstd::io::Read>> input, Limits limits, SharedAllocator allocator)
+auto Animation::open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits, DecodeAllocators allocators)
     -> ImageResult<Animation> {
     const auto request = rstd::min(image_prefix_bytes, limits.max_input_bytes);
     if (request == usize()) return Err(Error::LimitExceeded());
-    auto made = make_buffered_source(rstd::move(input), limits);
+    auto made = make_buffered_source(rstd::move(input), limits, allocators.working);
     if (made.is_err()) return Err(made.unwrap_err());
     auto reader = made.unwrap();
     auto peeked = reader.peek_prefix(request);
@@ -309,11 +316,11 @@ auto Animation::open(Box<dyn<rstd::io::Read>> input, Limits limits, SharedAlloca
     if (! limits.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
 
     auto opened = open_prefixed_decoder<ligif::StreamDecoder>(
-        rstd::move(reader), limits, rstd::move(allocator));
+        rstd::move(reader), limits, allocators.working.clone());
     if (opened.is_err()) return Err(opened.unwrap_err());
     auto decoder = opened.unwrap().into_animation();
     if (decoder.is_err()) return Err(source_error(decoder.unwrap_err()));
-    return Ok(Animation(decoder.unwrap(), limits));
+    return Ok(Animation(decoder.unwrap(), limits, rstd::move(allocators)));
 }
 
 auto Animation::info() const noexcept -> ImageInfo {
@@ -328,7 +335,7 @@ auto Animation::loop_count() const noexcept -> u32 {
 
 auto Animation::next_frame() -> ImageResult<Option<AnimationFrame>> {
     if (decoder_.is_none()) return Err(Error::InvalidState());
-    auto decoded = decoder_->next_frame();
+    auto decoded = decoder_->next_frame(allocators_.pixels.clone());
     if (decoded.is_err()) {
         decoder_ = None();
         return Err(source_error(decoded.unwrap_err()));
@@ -338,7 +345,7 @@ auto Animation::next_frame() -> ImageResult<Option<AnimationFrame>> {
 
     auto       decoded_frame = frame.unwrap();
     const auto metadata      = decoded_frame.info;
-    auto image = PipelineAccess::image(rstd::move(decoded_frame.pixels), Format::Gif, limits_);
+    auto image = PipelineAccess::image(rstd::move(decoded_frame.pixels), Format::Gif, limits_, allocators_.clone());
     if (image.is_err()) {
         decoder_ = None();
         return Err(image.unwrap_err());
@@ -350,11 +357,12 @@ auto Animation::next_frame() -> ImageResult<Option<AnimationFrame>> {
                               metadata.disposal })));
 }
 
-auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io::ReadRange> range)
+auto open_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits, const SharedAllocator& working,
+                 Option<rstd::io::ReadRange> range)
     -> ImageResult<Producer> {
     const auto request = rstd::min(image_prefix_bytes, limits.max_input_bytes);
     if (request == usize()) return Err(Error::LimitExceeded());
-    auto made = make_buffered_source(rstd::move(input), limits);
+    auto made = make_buffered_source(rstd::move(input), limits, working);
     if (made.is_err()) return Err(made.unwrap_err());
     auto reader = made.unwrap();
     auto peeked = reader.peek_prefix(request);
@@ -372,12 +380,12 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
         return open_bmp(rstd::move(reader).into_inner(),
                         saved.as_slice().subslice(usize(), count),
                         rstd::move(range),
-                        limits);
+                        limits, working);
     }
     if (ligif::matches_signature(prefix)) {
         if (! limits.allow_gif_first_frame) return Err(Error::UnsupportedAccess());
         return open_materialized_source<ligif::StreamDecoder>(
-            rstd::move(reader), Format::Gif, limits);
+            rstd::move(reader), Format::Gif, limits, working);
     }
 
     if (! is_png && ! is_jpeg) {
@@ -392,16 +400,17 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
         }
 
         return open_materialized_source<liwebp::StreamDecoder>(
-            rstd::move(reader), Format::Webp, limits);
+            rstd::move(reader), Format::Webp, limits, working);
     }
 
     if (limits.account_fixed_working_bytes) limits.max_working_bytes -= reader.capacity();
-    auto buffered = Box<dyn<rstd::io::Read>>::try_make(rstd::move(reader));
+    auto buffered = Box<dyn<rstd::io::Read>, SharedAllocator>::try_make_in(working.clone(),
+                                                                          rstd::move(reader));
     if (buffered.is_err()) return Err(Error::Allocation());
-    return open_codec_source(buffered.unwrap(), is_png ? Format::Png : Format::Jpeg, limits);
+    return open_codec_source(buffered.unwrap(), is_png ? Format::Png : Format::Jpeg, limits, working);
 }
 
-auto open_codec_source(Box<dyn<rstd::io::Read>> input, Format format, Limits limits)
+auto open_codec_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Format format, Limits limits, const SharedAllocator& working)
     -> ImageResult<Producer> {
     if (format == Format::Png) {
         auto opened = lipng::StreamDecoder::open(
@@ -411,9 +420,9 @@ auto open_codec_source(Box<dyn<rstd::io::Read>> input, Format format, Limits lim
               .max_chunks                  = limits.max_png_chunks,
               .inspect_animation           = true,
               .account_fixed_working_bytes = limits.account_fixed_working_bytes },
-            limits.max_working_bytes);
+            limits.max_working_bytes, working.clone());
         if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
-        return make_producer<CodecSource<lipng::StreamDecoder>>(opened.unwrap(), limits);
+        return make_producer<CodecSource<lipng::StreamDecoder>>(working, opened.unwrap(), limits, working.clone());
     }
     auto opened = lijpeg::StreamDecoder::open(
         rstd::move(input),
@@ -422,8 +431,8 @@ auto open_codec_source(Box<dyn<rstd::io::Read>> input, Format format, Limits lim
           .max_output_bytes            = limits.max_raster_bytes,
           .require_eof                 = limits.require_jpeg_eof,
           .account_fixed_working_bytes = limits.account_fixed_working_bytes },
-        limits.max_working_bytes);
+        limits.max_working_bytes, working.clone());
     if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
-    return make_producer<CodecSource<lijpeg::StreamDecoder>>(opened.unwrap(), limits);
+    return make_producer<CodecSource<lijpeg::StreamDecoder>>(working, opened.unwrap(), limits, working.clone());
 }
 } // namespace liimage

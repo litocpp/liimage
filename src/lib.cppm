@@ -111,9 +111,19 @@ struct Limits {
     bool allow_gif_first_frame = true;
 };
 
+using rstd::alloc::SharedAllocator;
+
+struct DecodeAllocators {
+    SharedAllocator working;
+    SharedAllocator pixels;
+
+    auto clone() const -> DecodeAllocators { return { working.clone(), pixels.clone() }; }
+};
+
 class Region {
-    Option<Box<RegionState>> state_;
-    explicit Region(Box<RegionState> state) noexcept;
+    using Storage = Box<RegionState, SharedAllocator>;
+    Option<Storage> state_;
+    explicit Region(Storage state) noexcept;
     friend struct PipelineAccess;
 
 public:
@@ -138,8 +148,9 @@ public:
 };
 
 class Image {
-    Option<Box<ImageState>> state_;
-    explicit Image(Box<ImageState> state) noexcept;
+    using Storage = Box<ImageState, SharedAllocator>;
+    Option<Storage> state_;
+    explicit Image(Storage state) noexcept;
     friend struct PipelineAccess;
 
 public:
@@ -148,20 +159,24 @@ public:
     ~Image();
 
     // The slice must remain valid until the image or its region session is finished.
-    static auto open(slice<u8> bytes, Limits limits = {}) -> ImageResult<Image>;
+    static auto open(slice<u8> bytes, Limits limits = {}, DecodeAllocators allocators = {})
+        -> ImageResult<Image>;
     // A reader supplies one encoded image. A PNG source must end at IEND.
-    static auto open(Box<dyn<rstd::io::Read>> input, Limits limits = {}) -> ImageResult<Image>;
+    static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits = {}, DecodeAllocators allocators = {})
+        -> ImageResult<Image>;
 
     template<typename R>
         requires rstd::Impled<R, rstd::io::Read>
-    static auto open(R input, Limits limits = {}) -> ImageResult<Image> {
-        auto source = Box<dyn<rstd::io::Read>>::try_make(rstd::move(input));
+    static auto open(R input, Limits limits = {}, DecodeAllocators allocators = {}) -> ImageResult<Image> {
+        auto source = Box<dyn<rstd::io::Read>, SharedAllocator>::try_make_in(allocators.working.clone(),
+                                                                            rstd::move(input));
         if (source.is_err()) return Err(Error::Allocation());
-        return open(source.unwrap(), limits);
+        return open(source.unwrap(), limits, rstd::move(allocators));
     }
 
     // Uncompressed BMP can read pixel rectangles directly from the range.
-    static auto open(rstd::io::ReadRange input, Limits limits = {}) -> ImageResult<Image>;
+    static auto open(rstd::io::ReadRange input, Limits limits = {}, DecodeAllocators allocators = {})
+        -> ImageResult<Image>;
     static auto from_pixels(licolor::PixelBuffer pixels, Limits limits = {}) -> ImageResult<Image>;
 
     auto info() const noexcept -> ImageInfo;
@@ -199,7 +214,8 @@ struct AnimationFrame {
 class Animation {
     Option<ligif::AnimationDecoder> decoder_;
     Limits                          limits_;
-    explicit Animation(ligif::AnimationDecoder decoder, Limits limits) noexcept;
+    DecodeAllocators                allocators_;
+    explicit Animation(ligif::AnimationDecoder decoder, Limits limits, DecodeAllocators allocators) noexcept;
 
 public:
     Animation(Animation&&) noexcept;
@@ -207,21 +223,26 @@ public:
     ~Animation();
 
     // The slice must remain valid for the duration of decoding.
-    static auto open(slice<u8>                    bytes,
-                     Limits                       limits    = {},
-                     rstd::alloc::SharedAllocator allocator = {}) -> ImageResult<Animation>;
+    static auto open(slice<u8> bytes, Limits limits = {}, DecodeAllocators allocators = {})
+        -> ImageResult<Animation>;
     // A reader supplies one GIF stream through its trailer.
-    static auto open(Box<dyn<rstd::io::Read>>     input,
-                     Limits                       limits    = {},
-                     rstd::alloc::SharedAllocator allocator = {}) -> ImageResult<Animation>;
+    static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits = {}, DecodeAllocators allocators = {})
+        -> ImageResult<Animation>;
 
     template<typename R>
         requires rstd::Impled<R, rstd::io::Read>
-    static auto open(R input, Limits limits = {}, rstd::alloc::SharedAllocator allocator = {})
+    static auto open(R input, Limits limits = {}, DecodeAllocators allocators = {})
         -> ImageResult<Animation> {
-        auto source = Box<dyn<rstd::io::Read>>::try_make(rstd::move(input));
+        auto source = Box<dyn<rstd::io::Read>, SharedAllocator>::try_make_in(allocators.working.clone(),
+                                                                            rstd::move(input));
         if (source.is_err()) return Err(Error::Allocation());
-        return open(source.unwrap(), limits, rstd::move(allocator));
+        return open(source.unwrap(), limits, rstd::move(allocators));
+    }
+
+    template<typename R>
+    static auto open(R input, Limits limits, SharedAllocator allocator) -> ImageResult<Animation> {
+        auto working = allocator.clone();
+        return open(rstd::move(input), limits, DecodeAllocators { rstd::move(working), rstd::move(allocator) });
     }
 
     // Full canvas dimensions and the pixel format and access of each returned frame.

@@ -122,11 +122,12 @@ auto decode_rle(const Bitmap&         bitmap,
 }
 
 auto decode_rle24(const Bitmap&         bitmap,
-                  Box<dyn<io::Read>>&   input,
+                  Box<dyn<io::Read>, rstd::alloc::SharedAllocator>&   input,
                   licolor::PixelViewMut output,
-                  usize                 max_working_bytes) -> ImageResult<empty> {
+                  usize                 max_working_bytes,
+                  const SharedAllocator& working) -> ImageResult<empty> {
     // IBM specifies byte counts. BMP Suite uses pixel counts for literal runs.
-    Vec<u8> compressed;
+    ::alloc::vec::Vec<u8, SharedAllocator> compressed(working.clone());
     auto    read = io::read_to_end_limited(input, compressed, max_working_bytes);
     if (read.is_err()) {
         auto error = read.unwrap_err();
@@ -281,11 +282,11 @@ constexpr auto black_runs  = make_fax_tree(true);
 constexpr auto end_of_line = 2561u;
 
 class FaxInput {
-    Box<dyn<io::Read>>& input_;
+    Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& input_;
     unsigned            next_ {}, bits_ {};
 
 public:
-    explicit FaxInput(Box<dyn<io::Read>>& input): input_(input) {}
+    explicit FaxInput(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& input): input_(input) {}
 
     auto bit() -> ImageResult<unsigned> {
         if (bits_ == 0) {
@@ -353,7 +354,7 @@ auto fax_run(FaxInput& input, bool black, bool first, unsigned remaining) -> Ima
     return Ok(total);
 }
 
-auto decode_huffman(const Bitmap& bitmap, Box<dyn<io::Read>>& input, licolor::PixelViewMut output)
+auto decode_huffman(const Bitmap& bitmap, Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& input, licolor::PixelViewMut output)
     -> ImageResult<empty> {
     FaxInput   codes(input);
     const auto width  = output.width.to_primitive();
@@ -382,13 +383,14 @@ auto decode_huffman(const Bitmap& bitmap, Box<dyn<io::Read>>& input, licolor::Pi
 } // namespace
 
 auto decode_bmp_runs(const Bitmap&         bitmap,
-                     Box<dyn<io::Read>>&   input,
+                     Box<dyn<io::Read>, rstd::alloc::SharedAllocator>&   input,
                      licolor::PixelViewMut output,
-                     usize                 max_working_bytes) -> ImageResult<empty> {
+                     usize                 max_working_bytes,
+                     const SharedAllocator& working) -> ImageResult<empty> {
     switch (bitmap.encoding) {
     case BmpEncoding::Rle4:
     case BmpEncoding::Rle8: return decode_rle(bitmap, input, output);
-    case BmpEncoding::Rle24: return decode_rle24(bitmap, input, output, max_working_bytes);
+    case BmpEncoding::Rle24: return decode_rle24(bitmap, input, output, max_working_bytes, working);
     case BmpEncoding::Huffman1d: return decode_huffman(bitmap, input, output);
     default: return Err(Error::InvalidBmp());
     }

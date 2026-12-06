@@ -36,11 +36,12 @@ struct Bitmap {
 };
 
 auto little_endian(slice<u8> bytes, usize offset, unsigned count) noexcept -> unsigned;
-auto read_bmp_bytes(Box<dyn<rstd::io::Read>>& reader, mut_ref<u8[]> output) -> ImageResult<empty>;
-auto read_bitmap(Box<dyn<rstd::io::Read>>& reader, slice<u8> prefix, u64 limit, u64& position)
+auto read_bmp_bytes(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>& reader, mut_ref<u8[]> output) -> ImageResult<empty>;
+auto read_bitmap(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>& reader, slice<u8> prefix, u64 limit, u64& position)
     -> ImageResult<Bitmap>;
-auto decode_bmp_runs(const Bitmap& bitmap, Box<dyn<rstd::io::Read>>& input,
-                     licolor::PixelViewMut output, usize max_working_bytes) -> ImageResult<empty>;
+auto decode_bmp_runs(const Bitmap& bitmap, Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>& input,
+                     licolor::PixelViewMut output, usize max_working_bytes,
+                     const SharedAllocator& working) -> ImageResult<empty>;
 auto write_bmp_pixels(Region region, mut_ref<dyn<rstd::io::Write>> sink,
                       usize max_working_bytes, usize max_output_bytes) -> ImageResult<empty>;
 } // namespace liimage

@@ -59,7 +59,9 @@ struct Axis {
     }
 };
 
-auto reserve(Vec<double>& values, usize count, usize& budget) -> ImageResult<empty> {
+using Weights = ::alloc::vec::Vec<double, SharedAllocator>;
+
+auto reserve(Weights& values, usize count, usize& budget) -> ImageResult<empty> {
     const auto bytes = count.checked_mul(usize(sizeof(double)));
     if (bytes.is_none() || *bytes > budget) return Err(Error::LimitExceeded());
     auto result = values.try_reserve_exact(count);
@@ -99,8 +101,8 @@ struct ResampleRows {
     unsigned                   maximum;
     bool                       has_alpha;
     usize                      bytes {};
-    Vec<double>                horizontal_weights;
-    Vec<double>                rows;
+    Weights                    horizontal_weights;
+    Weights                    rows;
     array<double, window_rows> totals {};
     size_t                     next_source, next_target;
 
@@ -110,7 +112,8 @@ struct ResampleRows {
                  Window               output_x,
                  Window               output_y,
                  size_t               source_x,
-                 licolor::PixelLayout layout)
+                 licolor::PixelLayout layout,
+                 const SharedAllocator& working)
         : source_row(rstd::move(source_row)),
           horizontal(horizontal),
           vertical(vertical),
@@ -127,20 +130,22 @@ struct ResampleRows {
                                                                   : vertical.source)),
           maximum(sample_bytes == 1 ? 255 : 65535),
           has_alpha(layout.has_alpha),
+          horizontal_weights(working.clone()),
+          rows(working.clone()),
           next_source(vertical.taps(output_y.first).first),
           next_target(output_y.first) {}
 
-    static auto make(ImageInfo input, ImageInfo output, Rect area, usize budget)
+    static auto make(ImageInfo input, ImageInfo output, Rect area, usize budget, const SharedAllocator& working)
         -> ImageResult<ResampleRows> {
         const auto   layout = licolor::pixel_layout(input.pixel_format);
         const Axis   horizontal(input.width, output.width), vertical(input.height, output.height);
         const Window columns { area.x.to_primitive(), (area.x + area.width).to_primitive() };
         const Window rows { area.y.to_primitive(), (area.y + area.height).to_primitive() };
         const auto   footprint = horizontal.footprint(columns);
-        auto row = raster(u32(footprint.end - footprint.first), u32(1), input.pixel_format, budget);
+        auto row = raster(u32(footprint.end - footprint.first), u32(1), input.pixel_format, budget, working);
         if (row.is_err()) return Err(row.unwrap_err());
         ResampleRows filter(
-            row.unwrap(), horizontal, vertical, columns, rows, footprint.first, layout);
+            row.unwrap(), horizontal, vertical, columns, rows, footprint.first, layout, working);
         auto allocated = filter.allocate(budget);
         if (allocated.is_err()) return Err(allocated.unwrap_err());
         return Ok(rstd::move(filter));
@@ -372,9 +377,10 @@ struct LocalResize : ProducerDefaults {
     Region    input;
     ImageInfo output;
     usize     budget;
+    SharedAllocator working;
 
-    LocalResize(Region input, ImageInfo output, usize budget)
-        : input(rstd::move(input)), output(output), budget(budget) {}
+    LocalResize(Region input, ImageInfo output, usize budget, SharedAllocator working)
+        : input(rstd::move(input)), output(output), budget(budget), working(rstd::move(working)) {}
 
     auto status() const -> ProducerStatus {
         auto image   = output;
@@ -383,7 +389,7 @@ struct LocalResize : ProducerDefaults {
     }
 
     auto prepare(Rect rect, licolor::PixelViewMut destination) -> ImageResult<empty> {
-        auto filter = ResampleRows::make(input.info(), output, rect, budget);
+        auto filter = ResampleRows::make(input.info(), output, rect, budget, working);
         if (filter.is_err()) return Err(filter.unwrap_err());
         return filter.unwrap().prepare(input, rect.y, destination);
     }
@@ -392,7 +398,8 @@ struct LocalResize : ProducerDefaults {
 };
 } // namespace
 
-auto make_resize(Region input, u32 width, u32 height, Limits limits) -> ImageResult<Producer> {
+auto make_resize(Region input, u32 width, u32 height, Limits limits, const SharedAllocator& working)
+    -> ImageResult<Producer> {
     const auto info   = input.info();
     const auto layout = licolor::pixel_layout(info.pixel_format);
     if (layout.channels == usize() || layout.channels > usize(4) ||
@@ -403,11 +410,11 @@ auto make_resize(Region input, u32 width, u32 height, Limits limits) -> ImageRes
     output.height     = height;
     const auto budget = limits.max_working_bytes;
     if (info.access == Access::Random || info.access == Access::Materialize)
-        return make_producer<LocalResize>(rstd::move(input), output, budget);
+        return make_producer<LocalResize>(working, rstd::move(input), output, budget, working.clone());
 
     output.access = Access::ForwardRows;
-    auto filter   = ResampleRows::make(info, output, { u32(), u32(), width, height }, budget);
+    auto filter   = ResampleRows::make(info, output, { u32(), u32(), width, height }, budget, working);
     if (filter.is_err()) return Err(filter.unwrap_err());
-    return make_producer<ForwardResize>(rstd::move(input), output, filter.unwrap());
+    return make_producer<ForwardResize>(working, rstd::move(input), output, filter.unwrap());
 }
 } // namespace liimage

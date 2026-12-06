@@ -196,6 +196,16 @@ TEST(GifAnimation, LeavesReaderAtTrailer) {
     EXPECT_EQ(position, animated.len());
 }
 
+TEST(GifSource, CanDisableStillDecodeWithoutDisablingAnimation) {
+    liimage::Limits limits { .allow_gif_first_frame = false };
+    auto still = liimage::Image::open(animated, limits);
+    ASSERT_TRUE(still.is_err());
+    EXPECT_TRUE(still.unwrap_err().kind() == liimage::ErrorKind::Unsupported);
+    auto playback = liimage::Animation::open(animated, limits);
+    ASSERT_TRUE(playback.is_ok());
+    EXPECT_TRUE(playback->next_frame().unwrap().is_some());
+}
+
 TEST(GifAnimation, ReportsTruncatedTrailerAfterFrames) {
     auto opened = liimage::Animation::open(animated.subslice(usize(), animated.len() - usize(1)));
     ASSERT_TRUE(opened.is_ok());

@@ -107,6 +107,8 @@ struct Limits {
     bool  png_jpeg_only              = false;
     // Charges fixed PNG and JPEG decoder allocations to the working limit.
     bool account_fixed_working_bytes = false;
+    // Disable still-image access to GIF when the caller will use Animation instead.
+    bool allow_gif_first_frame = true;
 };
 
 class Region {

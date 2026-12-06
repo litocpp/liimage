@@ -374,9 +374,11 @@ auto open_source(Box<dyn<rstd::io::Read>> input, Limits limits, Option<rstd::io:
                         rstd::move(range),
                         limits);
     }
-    if (ligif::matches_signature(prefix))
+    if (ligif::matches_signature(prefix)) {
+        if (! limits.allow_gif_first_frame) return Err(Error::UnsupportedAccess());
         return open_materialized_source<ligif::StreamDecoder>(
             rstd::move(reader), Format::Gif, limits);
+    }
 
     if (! is_png && ! is_jpeg) {
         const auto webp_request = rstd::min(webp_prefix_bytes, limits.max_input_bytes);

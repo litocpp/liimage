@@ -212,10 +212,12 @@ struct AnimationFrame {
 };
 
 class Animation {
-    Option<ligif::AnimationDecoder> decoder_;
-    Limits                          limits_;
-    DecodeAllocators                allocators_;
-    explicit Animation(ligif::AnimationDecoder decoder, Limits limits, DecodeAllocators allocators) noexcept;
+    using Decoder = rstd::Choice<rstd::choice_case<Format::Gif, ligif::AnimationDecoder>,
+                                 rstd::choice_case<Format::Webp, liwebp::AnimationDecoder>>;
+    Option<Decoder>  decoder_;
+    Limits           limits_;
+    DecodeAllocators allocators_;
+    explicit Animation(Decoder decoder, Limits limits, DecodeAllocators allocators) noexcept;
 
 public:
     Animation(Animation&&) noexcept;
@@ -225,16 +227,17 @@ public:
     // The slice must remain valid for the duration of decoding.
     static auto open(slice<u8> bytes, Limits limits = {}, DecodeAllocators allocators = {})
         -> ImageResult<Animation>;
-    // A reader supplies one GIF stream through its trailer.
-    static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits = {}, DecodeAllocators allocators = {})
-        -> ImageResult<Animation>;
+    // A reader supplies one GIF or animated WebP stream.
+    static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
+                     Limits                                                 limits = {},
+                     DecodeAllocators allocators = {}) -> ImageResult<Animation>;
 
     template<typename R>
         requires rstd::Impled<R, rstd::io::Read>
     static auto open(R input, Limits limits = {}, DecodeAllocators allocators = {})
         -> ImageResult<Animation> {
-        auto source = Box<dyn<rstd::io::Read>, SharedAllocator>::try_make_in(allocators.working.clone(),
-                                                                            rstd::move(input));
+        auto source = Box<dyn<rstd::io::Read>, SharedAllocator>::try_make_in(
+            allocators.working.clone(), rstd::move(input));
         if (source.is_err()) return Err(Error::Allocation());
         return open(source.unwrap(), limits, rstd::move(allocators));
     }
@@ -242,14 +245,16 @@ public:
     template<typename R>
     static auto open(R input, Limits limits, SharedAllocator allocator) -> ImageResult<Animation> {
         auto working = allocator.clone();
-        return open(rstd::move(input), limits, DecodeAllocators { rstd::move(working), rstd::move(allocator) });
+        return open(rstd::move(input),
+                    limits,
+                    DecodeAllocators { rstd::move(working), rstd::move(allocator) });
     }
 
     // Full canvas dimensions and the pixel format and access of each returned frame.
     auto info() const noexcept -> ImageInfo;
     // Total plays so far specified by the stream, including the first. Zero means infinite.
     auto loop_count() const noexcept -> u32;
-    // Each returned image owns its fully composed canvas. None indicates the trailer.
+    // Each returned image owns its fully composed canvas. None indicates the end of the stream.
     auto next_frame() -> ImageResult<Option<AnimationFrame>>;
 };
 } // namespace liimage

@@ -52,6 +52,8 @@ auto codec_error_kind(const CodecError& error) noexcept -> ErrorKind {
         if (error.is_Unsupported()) return ErrorKind::Unsupported;
     if constexpr (requires { error.is_UnsupportedAnimation(); })
         if (error.is_UnsupportedAnimation()) return ErrorKind::Unsupported;
+    if constexpr (requires { error.is_NotAnimated(); })
+        if (error.is_NotAnimated()) return ErrorKind::Unsupported;
     if constexpr (requires { error.is_UnsupportedChunk(); })
         if (error.is_UnsupportedChunk() || error.is_UnsupportedInterlace())
             return ErrorKind::Unsupported;

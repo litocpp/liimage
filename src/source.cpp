@@ -274,18 +274,49 @@ auto open_materialized_source(BufferedSource reader, Format format, Limits limit
     return make_producer<MaterializedSource<Decoder>>(
         working, opened.unwrap(), format, limits.allow_full_decode_fallback, working.clone());
 }
+auto animation_disposal(Disposal disposal) noexcept -> Disposal {
+    return disposal;
+}
+
+auto animation_disposal(liwebp::Disposal disposal) noexcept -> Disposal {
+    return disposal == liwebp::Disposal::Background ? Disposal::Background : Disposal::Keep;
+}
+
+template<typename Decoder>
+auto read_animation_frame(Decoder&                decoder,
+                          Format                  format,
+                          Limits                  limits,
+                          const DecodeAllocators& allocators)
+    -> ImageResult<Option<AnimationFrame>> {
+    auto decoded = decoder.next_frame(allocators.pixels.clone());
+    if (decoded.is_err()) return Err(source_error(decoded.unwrap_err()));
+    auto frame = decoded.unwrap();
+    if (frame.is_none()) return Ok(Option<AnimationFrame> {});
+
+    auto       data     = frame.unwrap();
+    const auto metadata = data.info;
+    auto image = PipelineAccess::image(rstd::move(data.pixels), format, limits, allocators.clone());
+    if (image.is_err()) return Err(image.unwrap_err());
+    return Ok(Option<AnimationFrame>(
+        Some(AnimationFrame { image.unwrap(),
+                              { metadata.left, metadata.top, metadata.width, metadata.height },
+                              metadata.delay_ms,
+                              animation_disposal(metadata.disposal) })));
+}
 } // namespace
 
-Animation::Animation(ligif::AnimationDecoder decoder, Limits limits, DecodeAllocators allocators) noexcept
+Animation::Animation(Decoder decoder, Limits limits, DecodeAllocators allocators) noexcept
     : decoder_(Some(rstd::move(decoder))), limits_(limits), allocators_(rstd::move(allocators)) {
 }
 Animation::Animation(Animation&& other) noexcept
-    : decoder_(other.decoder_.take()), limits_(other.limits_), allocators_(rstd::move(other.allocators_)) {
+    : decoder_(other.decoder_.take()),
+      limits_(other.limits_),
+      allocators_(rstd::move(other.allocators_)) {
 }
 auto Animation::operator=(Animation&& other) noexcept -> Animation& {
     if (this != &other) {
-        decoder_ = other.decoder_.take();
-        limits_  = other.limits_;
+        decoder_    = other.decoder_.take();
+        limits_     = other.limits_;
         allocators_ = rstd::move(other.allocators_);
     }
     return *this;
@@ -298,8 +329,9 @@ auto Animation::open(slice<u8> bytes, Limits limits, DecodeAllocators allocators
     return open(rstd::io::Cursor(bytes), limits, rstd::move(allocators));
 }
 
-auto Animation::open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits, DecodeAllocators allocators)
-    -> ImageResult<Animation> {
+auto Animation::open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
+                     Limits                                                 limits,
+                     DecodeAllocators allocators) -> ImageResult<Animation> {
     const auto request = rstd::min(image_prefix_bytes, limits.max_input_bytes);
     if (request == usize()) return Err(Error::LimitExceeded());
     auto made = make_buffered_source(rstd::move(input), limits, allocators.working);
@@ -307,54 +339,60 @@ auto Animation::open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> inpu
     auto reader = made.unwrap();
     auto peeked = reader.peek_prefix(request);
     if (peeked.is_err()) return Err(Error::Io(peeked.unwrap_err()));
-    const auto prefix = peeked.unwrap();
-    if (! ligif::matches_signature(prefix)) {
-        if (request < image_prefix_bytes && prefix.len() == request)
+    if (ligif::matches_signature(peeked.unwrap())) {
+        if (! limits.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
+        auto opened = open_prefixed_decoder<ligif::StreamDecoder>(
+            rstd::move(reader), limits, allocators.working.clone());
+        if (opened.is_err()) return Err(opened.unwrap_err());
+        auto decoder = opened.unwrap().into_animation();
+        if (decoder.is_err()) return Err(source_error(decoder.unwrap_err()));
+        return Ok(Animation(
+            Decoder::with<Format::Gif>(decoder.unwrap()), limits, rstd::move(allocators)));
+    }
+
+    const auto webp_request = rstd::min(webp_prefix_bytes, limits.max_input_bytes);
+    auto       webp_peeked  = reader.peek_prefix(webp_request);
+    if (webp_peeked.is_err()) return Err(Error::Io(webp_peeked.unwrap_err()));
+    const auto prefix = webp_peeked.unwrap();
+    if (! liwebp::matches_signature(prefix)) {
+        if (webp_request < webp_prefix_bytes && prefix.len() == webp_request)
             return Err(Error::LimitExceeded());
         return Err(Error::UnknownFormat());
     }
     if (! limits.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
-
-    auto opened = open_prefixed_decoder<ligif::StreamDecoder>(
+    auto opened = open_prefixed_decoder<liwebp::AnimationDecoder>(
         rstd::move(reader), limits, allocators.working.clone());
     if (opened.is_err()) return Err(opened.unwrap_err());
-    auto decoder = opened.unwrap().into_animation();
-    if (decoder.is_err()) return Err(source_error(decoder.unwrap_err()));
-    return Ok(Animation(decoder.unwrap(), limits, rstd::move(allocators)));
+    return Ok(
+        Animation(Decoder::with<Format::Webp>(opened.unwrap()), limits, rstd::move(allocators)));
 }
 
 auto Animation::info() const noexcept -> ImageInfo {
     if (decoder_.is_none()) return {};
-    const auto header = decoder_->info();
-    return { header.width, header.height, header.pixel_format(), Format::Gif, Access::Random };
+    if (decoder_->is<Format::Gif>()) {
+        const auto header = decoder_->as<Format::Gif>().info();
+        return { header.width, header.height, header.pixel_format(), Format::Gif, Access::Random };
+    }
+    const auto header = decoder_->as<Format::Webp>().info();
+    return { header.width,   header.height, header.pixel_format(), Format::Webp,
+             Access::Random, false,         { .animated = true } };
 }
 
 auto Animation::loop_count() const noexcept -> u32 {
-    return decoder_.is_some() ? decoder_->loop_count() : u32(1);
+    if (decoder_.is_none()) return u32(1);
+    return decoder_->is<Format::Gif>() ? decoder_->as<Format::Gif>().loop_count()
+                                       : decoder_->as<Format::Webp>().loop_count();
 }
 
 auto Animation::next_frame() -> ImageResult<Option<AnimationFrame>> {
     if (decoder_.is_none()) return Err(Error::InvalidState());
-    auto decoded = decoder_->next_frame(allocators_.pixels.clone());
-    if (decoded.is_err()) {
-        decoder_ = None();
-        return Err(source_error(decoded.unwrap_err()));
-    }
-    auto frame = decoded.unwrap();
-    if (frame.is_none()) return Ok(Option<AnimationFrame>());
-
-    auto       decoded_frame = frame.unwrap();
-    const auto metadata      = decoded_frame.info;
-    auto image = PipelineAccess::image(rstd::move(decoded_frame.pixels), Format::Gif, limits_, allocators_.clone());
-    if (image.is_err()) {
-        decoder_ = None();
-        return Err(image.unwrap_err());
-    }
-    return Ok(Option<AnimationFrame>(
-        Some(AnimationFrame { image.unwrap(),
-                              { metadata.left, metadata.top, metadata.width, metadata.height },
-                              metadata.delay_ms,
-                              metadata.disposal })));
+    auto frame =
+        decoder_->is<Format::Gif>()
+            ? read_animation_frame(decoder_->as<Format::Gif>(), Format::Gif, limits_, allocators_)
+            : read_animation_frame(
+                  decoder_->as<Format::Webp>(), Format::Webp, limits_, allocators_);
+    if (frame.is_err()) decoder_ = None();
+    return frame;
 }
 
 auto open_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits, const SharedAllocator& working,

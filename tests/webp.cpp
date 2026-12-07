@@ -38,7 +38,71 @@ constexpr auto encoded = "\x52\x49\x46\x46\x44\x00\x00\x00\x57\x45\x42\x50\x56\x
 
 constexpr auto rgba = "\x10\x20\x30\x00\x40\x50\x60\x40\x70\x80\x90\xff"
                       "\xa0\xb0\xc0\x80\xd0\xe0\xf0\x01\x12\x13\x14\xfe"_bytes;
+
+constexpr auto animated = "\x52\x49\x46\x46\x88\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x58"
+                          "\x0a\x00\x00\x00\x12\x00\x00\x00\x03\x00\x00\x01\x00\x00\x41\x4e"
+                          "\x49\x4d\x06\x00\x00\x00\xf4\x72\x35\x67\x03\x00\x41\x4e\x4d\x46"
+                          "\x2a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x01\x00\x00"
+                          "\x11\x00\x00\x02\x56\x50\x38\x4c\x11\x00\x00\x00\x2f\x01\x40\x00"
+                          "\x00\x07\x50\x88\x82\x16\xa4\xff\x81\x88\xe8\x7f\x00\x00\x41\x4e"
+                          "\x4d\x46\x2a\x00\x00\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x01"
+                          "\x00\x00\x1d\x00\x00\x03\x56\x50\x38\x4c\x11\x00\x00\x00\x2f\x01"
+                          "\x40\x00\x10\x07\x50\x91\x4a\x74\xb5\x80\x81\x88\xe8\x7f\x00\x00"_bytes;
 } // namespace
+
+TEST(WebpAnimation, ExposesFramesAsIndependentImages) {
+    using rstd::alloc::BudgetAllocator;
+    using rstd::alloc::SharedAllocator;
+    auto    work   = BudgetAllocator<>::try_make(usize(128 * 1024)).unwrap();
+    auto    output = BudgetAllocator<>::try_make(usize(64)).unwrap();
+    Vec<u8> bytes;
+    bytes.extend_from_slice(animated);
+    bytes.extend_from_slice("next stream"_bytes);
+    usize position {};
+    auto  opened = liimage::Animation::open(
+        CountingInput { bytes.as_slice(), position },
+        {},
+        { SharedAllocator::make(work.clone()), SharedAllocator::make(output.clone()) });
+    ASSERT_TRUE(opened.is_ok());
+    auto animation = opened.unwrap();
+    EXPECT_TRUE(animation.info().format == liimage::Format::Webp);
+    EXPECT_TRUE(animation.info().metadata.animated);
+    EXPECT_EQ(animation.loop_count(), u32(3));
+    EXPECT_EQ(position, usize(44));
+
+    auto first  = animation.next_frame().unwrap().unwrap();
+    auto second = animation.next_frame().unwrap().unwrap();
+    EXPECT_TRUE(animation.next_frame().unwrap().is_none());
+    EXPECT_EQ(position, animated.len());
+    EXPECT_EQ(first.delay_ms, u32(17));
+    EXPECT_EQ(second.delay_ms, u32(29));
+    EXPECT_EQ(second.source_rect.x, u32(2));
+    EXPECT_EQ(second.source_rect.width, u32(2));
+    EXPECT_TRUE(second.disposal == liimage::Disposal::Background);
+    EXPECT_TRUE(second.image.info().format == liimage::Format::Webp);
+    EXPECT_EQ(output.statistics().live_bytes, usize(64));
+    auto first_pixels = rstd::move(first.image).materialize().unwrap();
+    EXPECT_EQ(first_pixels.bytes().subslice(usize(8), usize(4)), "\0\0\0\0"_bytes);
+    auto         region = rstd::move(second.image).tile_cache().unwrap().region().unwrap();
+    array<u8, 8> row {};
+    auto         prepared = region.prepare_to(
+        { u32(2), u32(), u32(2), u32(1) },
+        { u32(2), u32(1), licolor::PixelFormat::Rgba8, usize(8), row.as_mut_slice() });
+    ASSERT_TRUE(prepared.is_ok());
+    EXPECT_EQ(row.as_slice(), "\x12\x22\xab\x80\x12\x22\xab\x80"_bytes);
+}
+
+TEST(WebpAnimation, PreservesStillEntryAndDecodePolicy) {
+    auto still = liimage::Image::open(animated);
+    ASSERT_TRUE(still.is_err());
+    EXPECT_TRUE(still.unwrap_err().kind() == liimage::ErrorKind::Unsupported);
+    auto disabled = liimage::Animation::open(animated, { .allow_full_decode_fallback = false });
+    ASSERT_TRUE(disabled.is_err());
+    EXPECT_TRUE(disabled.unwrap_err().is_UnsupportedAccess());
+    auto static_webp = liimage::Animation::open(encoded);
+    ASSERT_TRUE(static_webp.is_err());
+    EXPECT_TRUE(static_webp.unwrap_err().kind() == liimage::ErrorKind::Unsupported);
+}
 
 TEST(WebpSource, MaterializesStaticImage) {
     auto opened = liimage::Image::open(encoded);

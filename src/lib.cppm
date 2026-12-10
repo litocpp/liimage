@@ -3,10 +3,18 @@ module;
 export module liimage;
 export import rstd;
 export import licolor;
+#if LITO_FEAT_GIF
 import ligif;
+#endif
+#if LITO_FEAT_JPEG
 import lijpeg;
+#endif
+#if LITO_FEAT_PNG
 import lipng;
+#endif
+#if LITO_FEAT_WEBP
 import liwebp;
+#endif
 
 using namespace rstd::prelude;
 
@@ -19,6 +27,16 @@ struct PipelineAccess;
 
 export namespace liimage
 {
+enum class Format
+{
+    Memory,
+    Png,
+    Jpeg,
+    Bmp,
+    Webp,
+    Gif
+};
+
 enum class ErrorKind
 {
     InvalidInput,
@@ -28,6 +46,27 @@ enum class ErrorKind
     Io,
     Decode
 };
+
+#if LITO_FEAT_PNG
+#define LIIMAGE_PNG_ERROR (Png, (lipng::Error cause;)),
+#else
+#define LIIMAGE_PNG_ERROR
+#endif
+#if LITO_FEAT_JPEG
+#define LIIMAGE_JPEG_ERROR (Jpeg, (lijpeg::Error cause;)),
+#else
+#define LIIMAGE_JPEG_ERROR
+#endif
+#if LITO_FEAT_WEBP
+#define LIIMAGE_WEBP_ERROR (Webp, (liwebp::Error cause;)),
+#else
+#define LIIMAGE_WEBP_ERROR
+#endif
+#if LITO_FEAT_GIF
+#define LIIMAGE_GIF_ERROR (Gif, (ligif::Error cause;)),
+#else
+#define LIIMAGE_GIF_ERROR
+#endif
 
 class Error {
     RSTD_ENUM(Error,
@@ -40,29 +79,22 @@ class Error {
               (LimitExceeded),
               (Allocation),
               (Io, (rstd::io::Error cause;)),
-              (Png, (lipng::Error cause;)),
-              (Jpeg, (lijpeg::Error cause;)),
-              (InvalidBmp),
+              LIIMAGE_PNG_ERROR LIIMAGE_JPEG_ERROR(InvalidBmp),
               (UnsupportedBmp),
-              (Webp, (liwebp::Error cause;)),
-              (Gif, (ligif::Error cause;)))
+              LIIMAGE_WEBP_ERROR LIIMAGE_GIF_ERROR(UnsupportedFormat, (Format format;)))
 
 public:
     auto kind() const noexcept -> ErrorKind;
 };
 
+#undef LIIMAGE_PNG_ERROR
+#undef LIIMAGE_JPEG_ERROR
+#undef LIIMAGE_WEBP_ERROR
+#undef LIIMAGE_GIF_ERROR
+
 template<typename T>
 using ImageResult = Result<T, Error>;
 
-enum class Format
-{
-    Memory,
-    Png,
-    Jpeg,
-    Bmp,
-    Webp,
-    Gif
-};
 enum class Access
 {
     Random,
@@ -162,21 +194,24 @@ public:
     static auto open(slice<u8> bytes, Limits limits = {}, DecodeAllocators allocators = {})
         -> ImageResult<Image>;
     // A reader supplies one encoded image. A PNG source must end at IEND.
-    static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits = {}, DecodeAllocators allocators = {})
-        -> ImageResult<Image>;
+    static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
+                     Limits                                                 limits = {},
+                     DecodeAllocators allocators = {}) -> ImageResult<Image>;
 
     template<typename R>
         requires rstd::Impled<R, rstd::io::Read>
-    static auto open(R input, Limits limits = {}, DecodeAllocators allocators = {}) -> ImageResult<Image> {
-        auto source = Box<dyn<rstd::io::Read>, SharedAllocator>::try_make_in(allocators.working.clone(),
-                                                                            rstd::move(input));
+    static auto open(R input, Limits limits = {}, DecodeAllocators allocators = {})
+        -> ImageResult<Image> {
+        auto source = Box<dyn<rstd::io::Read>, SharedAllocator>::try_make_in(
+            allocators.working.clone(), rstd::move(input));
         if (source.is_err()) return Err(Error::Allocation());
         return open(source.unwrap(), limits, rstd::move(allocators));
     }
 
     // Uncompressed BMP can read pixel rectangles directly from the range.
-    static auto open(rstd::io::ReadRange input, Limits limits = {}, DecodeAllocators allocators = {})
-        -> ImageResult<Image>;
+    static auto open(rstd::io::ReadRange input,
+                     Limits              limits     = {},
+                     DecodeAllocators    allocators = {}) -> ImageResult<Image>;
     static auto from_pixels(licolor::PixelBuffer pixels, Limits limits = {}) -> ImageResult<Image>;
 
     auto info() const noexcept -> ImageInfo;
@@ -202,7 +237,13 @@ public:
                    usize max_output_bytes = usize(256 * 1024 * 1024)) && -> ImageResult<empty>;
 };
 
-using Disposal = ligif::Disposal;
+enum class Disposal
+{
+    Unspecified,
+    Keep,
+    Background,
+    Previous
+};
 
 struct AnimationFrame {
     Image    image;
@@ -212,12 +253,23 @@ struct AnimationFrame {
 };
 
 class Animation {
-    using Decoder = rstd::Choice<rstd::choice_case<Format::Gif, ligif::AnimationDecoder>,
-                                 rstd::choice_case<Format::Webp, liwebp::AnimationDecoder>>;
+#if LITO_FEAT_GIF || LITO_FEAT_WEBP
+    using Decoder = rstd::Choice<
+#if LITO_FEAT_GIF
+        rstd::choice_case<Format::Gif, ligif::AnimationDecoder>
+#endif
+#if LITO_FEAT_GIF && LITO_FEAT_WEBP
+        ,
+#endif
+#if LITO_FEAT_WEBP
+        rstd::choice_case<Format::Webp, liwebp::AnimationDecoder>
+#endif
+        >;
     Option<Decoder>  decoder_;
     Limits           limits_;
     DecodeAllocators allocators_;
     explicit Animation(Decoder decoder, Limits limits, DecodeAllocators allocators) noexcept;
+#endif
 
 public:
     Animation(Animation&&) noexcept;
@@ -269,6 +321,9 @@ struct Impl<fmt::Display, liimage::Error> : ImplBase<liimage::Error> {
             RSTD_CASE(UnknownFormat) {
                 return f.write_str("unknown image format"_str);
             }
+            RSTD_CASE(UnsupportedFormat) {
+                return f.write_str("image format support is disabled"_str);
+            }
             RSTD_CASE(InvalidState) {
                 return f.write_str("invalid image state"_str);
             }
@@ -293,24 +348,32 @@ struct Impl<fmt::Display, liimage::Error> : ImplBase<liimage::Error> {
             RSTD_CASE(Io, cause) {
                 return f.write_fmt(fmt::Arguments::make("image I/O: {}", cause));
             }
+#if LITO_FEAT_PNG
             RSTD_CASE(Png, cause) {
                 return f.write_fmt(fmt::Arguments::make("{}", cause));
             }
+#endif
+#if LITO_FEAT_JPEG
             RSTD_CASE(Jpeg, cause) {
                 return f.write_fmt(fmt::Arguments::make("{}", cause));
             }
+#endif
             RSTD_CASE(InvalidBmp) {
                 return f.write_str("invalid BMP data"_str);
             }
             RSTD_CASE(UnsupportedBmp) {
                 return f.write_str("unsupported BMP encoding"_str);
             }
+#if LITO_FEAT_WEBP
             RSTD_CASE(Webp, cause) {
                 return f.write_fmt(fmt::Arguments::make("{}", cause));
             }
+#endif
+#if LITO_FEAT_GIF
             RSTD_CASE(Gif, cause) {
                 return f.write_fmt(fmt::Arguments::make("{}", cause));
             }
+#endif
         }
         return false;
     }
@@ -326,18 +389,26 @@ struct Impl<error::Error, liimage::Error> : DefaultInImpl<error::Error, liimage:
             RSTD_CASE(Io, cause) {
                 return Some(dyn<error::Error>::from_ref(cause));
             }
+#if LITO_FEAT_PNG
             RSTD_CASE(Png, cause) {
                 return Some(dyn<error::Error>::from_ref(cause));
             }
+#endif
+#if LITO_FEAT_JPEG
             RSTD_CASE(Jpeg, cause) {
                 return Some(dyn<error::Error>::from_ref(cause));
             }
+#endif
+#if LITO_FEAT_WEBP
             RSTD_CASE(Webp, cause) {
                 return Some(dyn<error::Error>::from_ref(cause));
             }
+#endif
+#if LITO_FEAT_GIF
             RSTD_CASE(Gif, cause) {
                 return Some(dyn<error::Error>::from_ref(cause));
             }
+#endif
         default: return None();
         }
     }

@@ -69,6 +69,9 @@ auto Error::kind() const noexcept -> ErrorKind {
         RSTD_CASE(UnknownFormat) {
             return ErrorKind::Unsupported;
         }
+        RSTD_CASE(UnsupportedFormat) {
+            return ErrorKind::Unsupported;
+        }
         RSTD_CASE(UnsupportedAccess) {
             return ErrorKind::Unsupported;
         }
@@ -99,18 +102,26 @@ auto Error::kind() const noexcept -> ErrorKind {
         RSTD_CASE(Io) {
             return ErrorKind::Io;
         }
+#if LITO_FEAT_PNG
         RSTD_CASE(Png, cause) {
             return codec_error_kind(cause);
         }
+#endif
+#if LITO_FEAT_JPEG
         RSTD_CASE(Jpeg, cause) {
             return codec_error_kind(cause);
         }
+#endif
+#if LITO_FEAT_WEBP
         RSTD_CASE(Webp, cause) {
             return codec_error_kind(cause);
         }
+#endif
+#if LITO_FEAT_GIF
         RSTD_CASE(Gif, cause) {
             return codec_error_kind(cause);
         }
+#endif
     }
     return ErrorKind::Decode;
 }
@@ -140,16 +151,19 @@ auto raster_bytes(u32 width, u32 height, licolor::PixelFormat format) -> Option<
     });
 }
 
-auto raster(u32 width, u32 height, licolor::PixelFormat format, usize limit, const SharedAllocator& allocator)
-    -> ImageResult<licolor::PixelBuffer> {
+auto raster(u32                    width,
+            u32                    height,
+            licolor::PixelFormat   format,
+            usize                  limit,
+            const SharedAllocator& allocator) -> ImageResult<licolor::PixelBuffer> {
     auto result = licolor::PixelBuffer::make(width, height, format, limit, allocator.clone());
     if (result.is_err()) return Err(pixel_error(result.unwrap_err()));
     return Ok(result.unwrap());
 }
 
 struct ImageState {
-    Producer producer;
-    Limits   limits;
+    Producer         producer;
+    Limits           limits;
     DecodeAllocators allocators;
 
     ImageState(Producer source, Limits limits, DecodeAllocators allocators)
@@ -176,15 +190,17 @@ struct RegionState {
     }
 };
 
-auto PipelineAccess::image(Producer producer, Limits limits, DecodeAllocators allocators) -> ImageResult<Image> {
+auto PipelineAccess::image(Producer producer, Limits limits, DecodeAllocators allocators)
+    -> ImageResult<Image> {
     auto control = allocators.working.clone();
-    auto state = Image::Storage::try_make_in(rstd::move(control), rstd::move(producer), limits,
-                                            rstd::move(allocators));
+    auto state   = Image::Storage::try_make_in(
+        rstd::move(control), rstd::move(producer), limits, rstd::move(allocators));
     if (state.is_err()) return Err(Error::Allocation());
     return Ok(Image(state.unwrap()));
 }
 
-auto PipelineAccess::region(Producer producer, const SharedAllocator& working) -> ImageResult<Region> {
+auto PipelineAccess::region(Producer producer, const SharedAllocator& working)
+    -> ImageResult<Region> {
     auto state = Region::Storage::try_make_in(working.clone(), rstd::move(producer));
     if (state.is_err()) return Err(Error::Allocation());
     return Ok(Region(state.unwrap()));
@@ -215,7 +231,8 @@ struct MemoryProducer : ProducerDefaults {
 
     auto finish() -> ImageResult<empty> { return Ok(empty {}); }
 
-    auto take_pixels(usize limit, const SharedAllocator&) -> ImageResult<Option<licolor::PixelBuffer>> {
+    auto take_pixels(usize limit, const SharedAllocator&)
+        -> ImageResult<Option<licolor::PixelBuffer>> {
         if (pixels.bytes().len() > limit) return Err(Error::LimitExceeded());
         return Ok(Option<licolor::PixelBuffer>(Some(rstd::move(pixels))));
     }
@@ -301,16 +318,20 @@ auto Region::operator=(Region&& other) noexcept -> Region& {
 }
 Region::~Region() = default;
 
-auto Image::open(slice<u8> bytes, Limits limits, DecodeAllocators allocators) -> ImageResult<Image> {
+auto Image::open(slice<u8> bytes, Limits limits, DecodeAllocators allocators)
+    -> ImageResult<Image> {
     if (bytes.len() > limits.max_input_bytes) return Err(Error::LimitExceeded());
+#if LITO_FEAT_BMP
     if (matches_bmp_signature(bytes)) {
-        auto source = rstd::io::SharedReadAt::try_make_in(allocators.working.clone(), rstd::io::Cursor(bytes));
+        auto source = rstd::io::SharedReadAt::try_make_in(allocators.working.clone(),
+                                                          rstd::io::Cursor(bytes));
         if (source.is_err()) return Err(Error::Allocation());
         auto range =
             rstd::io::ReadRange::make(source.unwrap(), u64(), u64(bytes.len().to_primitive()));
         if (range.is_err()) return Err(Error::Io(range.unwrap_err()));
         return open(range.unwrap(), limits, rstd::move(allocators));
     }
+#endif
     return open(rstd::io::Cursor(bytes), limits, rstd::move(allocators));
 }
 
@@ -319,15 +340,16 @@ auto Image::open(rstd::io::ReadRange input, Limits limits, DecodeAllocators allo
     if (input.len() > u64(limits.max_input_bytes.to_primitive()))
         return Err(Error::LimitExceeded());
     auto reader = Box<dyn<rstd::io::Read>, SharedAllocator>::try_make_in(allocators.working.clone(),
-                                                                        input.reader());
+                                                                         input.reader());
     if (reader.is_err()) return Err(Error::Allocation());
     auto source = open_source(reader.unwrap(), limits, allocators.working, Some(rstd::move(input)));
     if (source.is_err()) return Err(source.unwrap_err());
     return PipelineAccess::image(source.unwrap(), limits, rstd::move(allocators));
 }
 
-auto Image::open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits, DecodeAllocators allocators)
-    -> ImageResult<Image> {
+auto Image::open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
+                 Limits                                                 limits,
+                 DecodeAllocators allocators) -> ImageResult<Image> {
     auto source = open_source(rstd::move(input), limits, allocators.working);
     if (source.is_err()) return Err(source.unwrap_err());
     return PipelineAccess::image(source.unwrap(), limits, rstd::move(allocators));
@@ -337,9 +359,10 @@ auto Image::from_pixels(licolor::PixelBuffer pixels, Limits limits) -> ImageResu
     return PipelineAccess::image(rstd::move(pixels), Format::Memory, limits, {});
 }
 
-auto PipelineAccess::image(licolor::PixelBuffer pixels, Format format, Limits limits,
-                           DecodeAllocators allocators)
-    -> ImageResult<Image> {
+auto PipelineAccess::image(licolor::PixelBuffer pixels,
+                           Format               format,
+                           Limits               limits,
+                           DecodeAllocators     allocators) -> ImageResult<Image> {
     auto valid = pixels.view().validate();
     if (valid.is_err()) return Err(pixel_error(valid.unwrap_err()));
     auto source = make_producer<MemoryProducer>(allocators.working, rstd::move(pixels), format);
@@ -360,9 +383,9 @@ auto Image::crop(Rect rect) && -> ImageResult<Image> {
     if (rect.width == input.width && rect.height == input.height)
         return Ok(Image(state_.take().unwrap()));
 
-    const auto limits = (*state_)->limits;
-    auto allocators = (*state_)->allocators.clone();
-    auto       region = rstd::move(*this).region();
+    const auto limits     = (*state_)->limits;
+    auto       allocators = (*state_)->allocators.clone();
+    auto       region     = rstd::move(*this).region();
     if (region.is_err()) return Err(region.unwrap_err());
     auto cropped = make_producer<CropProducer>(allocators.working, region.unwrap(), rect);
     if (cropped.is_err()) return Err(cropped.unwrap_err());
@@ -375,9 +398,9 @@ auto Image::resize(u32 width, u32 height) && -> ImageResult<Image> {
     const auto input = info();
     if (input.width == width && input.height == height) return Ok(Image(state_.take().unwrap()));
 
-    const auto limits = (*state_)->limits;
-    auto allocators = (*state_)->allocators.clone();
-    auto       region = rstd::move(*this).region();
+    const auto limits     = (*state_)->limits;
+    auto       allocators = (*state_)->allocators.clone();
+    auto       region     = rstd::move(*this).region();
     if (region.is_err()) return Err(region.unwrap_err());
     auto resized = make_resize(region.unwrap(), width, height, limits, allocators.working);
     if (resized.is_err()) return Err(resized.unwrap_err());
@@ -411,12 +434,13 @@ auto Image::tile_cache(TileOptions options) && -> ImageResult<Image> {
         options.max_bands == usize())
         return Err(Error::InvalidRegion());
 
-    const auto limits = (*state_)->limits;
-    const auto input  = info();
-    auto allocators = (*state_)->allocators.clone();
-    auto       region = open_region(state_);
+    const auto limits     = (*state_)->limits;
+    const auto input      = info();
+    auto       allocators = (*state_)->allocators.clone();
+    auto       region     = open_region(state_);
     if (region.is_err()) return Err(region.unwrap_err());
-    auto cache = TileCache::make(region.unwrap(), options, limits.max_working_bytes, allocators.working);
+    auto cache =
+        TileCache::make(region.unwrap(), options, limits.max_working_bytes, allocators.working);
     if (cache.is_err()) return Err(cache.unwrap_err());
     auto producer = make_producer<CacheProducer>(allocators.working, cache.unwrap(), input, false);
     if (producer.is_err()) return Err(producer.unwrap_err());
@@ -425,9 +449,9 @@ auto Image::tile_cache(TileOptions options) && -> ImageResult<Image> {
 
 auto Image::region() && -> ImageResult<Region> {
     if (state_.is_none()) return Err(Error::InvalidState());
-    const auto limit  = (*state_)->limits.max_working_bytes;
-    auto working = (*state_)->allocators.working.clone();
-    auto       opened = open_region(state_);
+    const auto limit   = (*state_)->limits.max_working_bytes;
+    auto       working = (*state_)->allocators.working.clone();
+    auto       opened  = open_region(state_);
     if (opened.is_err()) return Err(opened.unwrap_err());
     auto       input = opened.unwrap();
     const auto info  = input.info();
@@ -509,7 +533,8 @@ auto Image::materialize() && -> ImageResult<licolor::PixelBuffer> {
         state_ = None();
         return Ok(pixels.unwrap());
     }
-    auto buffer = raster(info.width, info.height, info.pixel_format, limit, (*state_)->allocators.pixels);
+    auto buffer =
+        raster(info.width, info.height, info.pixel_format, limit, (*state_)->allocators.pixels);
     if (buffer.is_err()) return Err(buffer.unwrap_err());
     auto opened = open_region(state_);
     if (opened.is_err()) return Err(opened.unwrap_err());
@@ -550,13 +575,13 @@ auto Image::materialize_rgba8() && -> ImageResult<licolor::PixelBuffer> {
     if (! convert) return rstd::move(source).materialize();
 
     if (! rows) {
-        auto output = (*state)->allocators.pixels.clone();
+        auto output                 = (*state)->allocators.pixels.clone();
         (*state)->allocators.pixels = (*state)->allocators.working.clone();
-        auto native = rstd::move(source).materialize();
+        auto native                 = rstd::move(source).materialize();
         if (native.is_err()) return Err(native.unwrap_err());
         auto result = raster(info.width, info.height, rgba8, raster_limit, output);
         if (result.is_err()) return Err(result.unwrap_err());
-        auto pixels = result.unwrap();
+        auto pixels    = result.unwrap();
         auto converted = licolor::convert_to_rgba8(native->view(), pixels.view_mut());
         if (converted.is_err()) return Err(pixel_error(converted.unwrap_err()));
         return Ok(rstd::move(pixels));
@@ -564,7 +589,8 @@ auto Image::materialize_rgba8() && -> ImageResult<licolor::PixelBuffer> {
 
     auto result = raster(info.width, info.height, rgba8, raster_limit, (*state)->allocators.pixels);
     if (result.is_err()) return Err(result.unwrap_err());
-    auto scratch = raster(info.width, u32(1), info.pixel_format, scratch_bytes, (*state)->allocators.working);
+    auto scratch =
+        raster(info.width, u32(1), info.pixel_format, scratch_bytes, (*state)->allocators.working);
     if (scratch.is_err()) return Err(scratch.unwrap_err());
     auto opened = open_region(state);
     if (opened.is_err()) return Err(opened.unwrap_err());
@@ -586,6 +612,7 @@ auto Image::materialize_rgba8() && -> ImageResult<licolor::PixelBuffer> {
 
 auto Image::write_png(mut_ref<dyn<rstd::io::Write>> sink,
                       usize                         max_output_bytes) && -> ImageResult<empty> {
+#if LITO_FEAT_PNG
     if (state_.is_none()) return Err(Error::InvalidState());
     const auto info = this->info();
     if (info.pixel_format == licolor::PixelFormat::Cmyk8) return Err(Error::UnsupportedPixels());
@@ -595,7 +622,10 @@ auto Image::write_png(mut_ref<dyn<rstd::io::Write>> sink,
     if (stride.is_none() || *stride > working) return Err(Error::LimitExceeded());
     const auto rows =
         rstd::min(usize(info.height.to_primitive()), rstd::min(usize(8), working / *stride));
-    auto buffer = raster(info.width, u32(rows.to_primitive()), info.pixel_format, working,
+    auto buffer = raster(info.width,
+                         u32(rows.to_primitive()),
+                         info.pixel_format,
+                         working,
                          (*state_)->allocators.working);
     if (buffer.is_err()) return Err(buffer.unwrap_err());
     auto encoded = lipng::RowEncoder::open(sink,
@@ -629,13 +659,20 @@ auto Image::write_png(mut_ref<dyn<rstd::io::Write>> sink,
     auto finished = encoder.finish();
     if (finished.is_err()) return Err(Error::Png(finished.unwrap_err()));
     return Ok(empty {});
+#else
+    return Err(Error::UnsupportedFormat(Format::Png));
+#endif
 }
 auto Image::write_bmp(mut_ref<dyn<rstd::io::Write>> sink,
                       usize                         max_output_bytes) && -> ImageResult<empty> {
+#if LITO_FEAT_BMP
     if (state_.is_none()) return Err(Error::InvalidState());
     const auto working = (*state_)->limits.max_working_bytes;
     auto       region  = open_region(state_);
     if (region.is_err()) return Err(region.unwrap_err());
     return write_bmp_pixels(region.unwrap(), sink, working, max_output_bytes);
+#else
+    return Err(Error::UnsupportedFormat(Format::Bmp));
+#endif
 }
 } // namespace liimage

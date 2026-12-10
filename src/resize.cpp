@@ -106,13 +106,13 @@ struct ResampleRows {
     array<double, window_rows> totals {};
     size_t                     next_source, next_target;
 
-    ResampleRows(licolor::PixelBuffer source_row,
-                 Axis                 horizontal,
-                 Axis                 vertical,
-                 Window               output_x,
-                 Window               output_y,
-                 size_t               source_x,
-                 licolor::PixelLayout layout,
+    ResampleRows(licolor::PixelBuffer   source_row,
+                 Axis                   horizontal,
+                 Axis                   vertical,
+                 Window                 output_x,
+                 Window                 output_y,
+                 size_t                 source_x,
+                 licolor::PixelLayout   layout,
                  const SharedAllocator& working)
         : source_row(rstd::move(source_row)),
           horizontal(horizontal),
@@ -135,14 +135,16 @@ struct ResampleRows {
           next_source(vertical.taps(output_y.first).first),
           next_target(output_y.first) {}
 
-    static auto make(ImageInfo input, ImageInfo output, Rect area, usize budget, const SharedAllocator& working)
+    static auto
+    make(ImageInfo input, ImageInfo output, Rect area, usize budget, const SharedAllocator& working)
         -> ImageResult<ResampleRows> {
         const auto   layout = licolor::pixel_layout(input.pixel_format);
         const Axis   horizontal(input.width, output.width), vertical(input.height, output.height);
         const Window columns { area.x.to_primitive(), (area.x + area.width).to_primitive() };
         const Window rows { area.y.to_primitive(), (area.y + area.height).to_primitive() };
         const auto   footprint = horizontal.footprint(columns);
-        auto row = raster(u32(footprint.end - footprint.first), u32(1), input.pixel_format, budget, working);
+        auto         row       = raster(
+            u32(footprint.end - footprint.first), u32(1), input.pixel_format, budget, working);
         if (row.is_err()) return Err(row.unwrap_err());
         ResampleRows filter(
             row.unwrap(), horizontal, vertical, columns, rows, footprint.first, layout, working);
@@ -374,9 +376,9 @@ struct ForwardResize : ProducerDefaults {
 };
 
 struct LocalResize : ProducerDefaults {
-    Region    input;
-    ImageInfo output;
-    usize     budget;
+    Region          input;
+    ImageInfo       output;
+    usize           budget;
     SharedAllocator working;
 
     LocalResize(Region input, ImageInfo output, usize budget, SharedAllocator working)
@@ -410,10 +412,12 @@ auto make_resize(Region input, u32 width, u32 height, Limits limits, const Share
     output.height     = height;
     const auto budget = limits.max_working_bytes;
     if (info.access == Access::Random || info.access == Access::Materialize)
-        return make_producer<LocalResize>(working, rstd::move(input), output, budget, working.clone());
+        return make_producer<LocalResize>(
+            working, rstd::move(input), output, budget, working.clone());
 
     output.access = Access::ForwardRows;
-    auto filter   = ResampleRows::make(info, output, { u32(), u32(), width, height }, budget, working);
+    auto filter =
+        ResampleRows::make(info, output, { u32(), u32(), width, height }, budget, working);
     if (filter.is_err()) return Err(filter.unwrap_err());
     return make_producer<ForwardResize>(working, rstd::move(input), output, filter.unwrap());
 }

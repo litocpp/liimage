@@ -74,9 +74,11 @@ auto open_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, L
                  Option<rstd::io::ReadRange> range = {}) -> ImageResult<Producer>;
 auto open_codec_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Format format, Limits limits, const SharedAllocator& working)
     -> ImageResult<Producer>;
+#if LITO_FEAT_BMP
 auto matches_bmp_signature(slice<u8> prefix) noexcept -> bool;
 auto open_bmp(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, slice<u8> prefix,
               Option<rstd::io::ReadRange> range, Limits limits, const SharedAllocator& working) -> ImageResult<Producer>;
+#endif
 auto pixel_error(licolor::PixelError error) -> Error;
 auto raster_bytes(u32 width, u32 height, licolor::PixelFormat format) -> Option<usize>;
 auto raster(u32 width, u32 height, licolor::PixelFormat format, usize limit, const SharedAllocator& = {})

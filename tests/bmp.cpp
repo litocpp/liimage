@@ -1,6 +1,8 @@
 #include <rstd/test/gtest.hpp>
 import liimage;
+#if LITO_FEAT_PNG
 import lipng;
+#endif
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -257,6 +259,7 @@ TEST(Bmp, ReadsCoreRgbTriplesAndShortOs2Header) {
     EXPECT_EQ(os2_pixels.bytes(), top_rgb);
 }
 
+#if LITO_FEAT_PNG
 TEST(Bmp, EmbeddedPngUsesItsDeclaredRangeAndValidatesDimensions) {
     lipng::Image png;
     png.header = { u32(3), u32(1), lipng::ColorType::Rgb, u8(8), lipng::Interlace::None };
@@ -296,6 +299,9 @@ TEST(Bmp, EmbeddedPngUsesItsDeclaredRangeAndValidatesDimensions) {
     EXPECT_TRUE(failed.unwrap_err().is_Png());
 }
 
+#endif
+
+#if LITO_FEAT_JPEG
 TEST(Bmp, EmbeddedJpegKeepsScaledDecodeForThumbnail) {
     Vec<u8> jpeg;
     jpeg.extend_from_slice("\xff\xd8\xff\xdb\x00\x43\x00"_bytes);
@@ -322,3 +328,26 @@ TEST(Bmp, EmbeddedJpegKeepsScaledDecodeForThumbnail) {
     EXPECT_EQ(output.bytes(), "\x80\x80\x80\x80"_bytes);
     EXPECT_TRUE(region.finish().is_ok());
 }
+
+#endif
+
+#if ! LITO_FEAT_PNG || ! LITO_FEAT_JPEG
+TEST(Bmp, ReportsDisabledEmbeddedCodec) {
+#if ! LITO_FEAT_PNG
+    const auto png_bmp = bmp(1, 1, 0, 5, "\x89PNG\r\n\x1a\n"_bytes);
+    auto       png     = liimage::Image::open(png_bmp.as_slice());
+    ASSERT_TRUE(png.is_err());
+    const auto png_error = png.unwrap_err();
+    ASSERT_TRUE(png_error.is_UnsupportedFormat());
+    EXPECT_EQ(png_error.as_UnsupportedFormat().format, liimage::Format::Png);
+#endif
+#if ! LITO_FEAT_JPEG
+    const auto jpeg_bmp = bmp(1, 1, 0, 4, "\xff\xd8\xff\xd9"_bytes);
+    auto       jpeg     = liimage::Image::open(jpeg_bmp.as_slice());
+    ASSERT_TRUE(jpeg.is_err());
+    const auto jpeg_error = jpeg.unwrap_err();
+    ASSERT_TRUE(jpeg_error.is_UnsupportedFormat());
+    EXPECT_EQ(jpeg_error.as_UnsupportedFormat().format, liimage::Format::Jpeg);
+#endif
+}
+#endif

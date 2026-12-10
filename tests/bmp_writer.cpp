@@ -1,6 +1,8 @@
 #include <rstd/test/gtest.hpp>
 import liimage;
+#if LITO_FEAT_PNG
 import lipng;
+#endif
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -141,6 +143,7 @@ TEST(BmpWriter, PreflightsBudgetsAndPropagatesWriteErrors) {
     EXPECT_EQ(output.flushes, 0u);
 }
 
+#if LITO_FEAT_PNG
 TEST(BmpWriter, StreamsPngAndOnlyFlushesAfterSourceValidation) {
     lipng::Image png;
     png.header        = { u32(2), u32(2), lipng::ColorType::Rgb, u8(8), lipng::Interlace::None };
@@ -166,3 +169,5 @@ TEST(BmpWriter, StreamsPngAndOnlyFlushesAfterSourceValidation) {
     EXPECT_TRUE(result.unwrap_err().is_Png());
     EXPECT_EQ(invalid.flushes, 0u);
 }
+
+#endif

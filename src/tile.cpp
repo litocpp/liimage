@@ -29,23 +29,23 @@ auto paste(licolor::PixelView input, Rect tile, Rect rect, licolor::PixelViewMut
 } // namespace
 
 struct TileCache::State {
-    Region        input;
-    ImageInfo     image;
-    TileOptions   options;
-    bool          windowed;
-    u32           slot_width, slot_height;
-    usize         slot_bytes, capacity;
-    SharedAllocator working;
+    Region                                       input;
+    ImageInfo                                    image;
+    TileOptions                                  options;
+    bool                                         windowed;
+    u32                                          slot_width, slot_height;
+    usize                                        slot_bytes, capacity;
+    SharedAllocator                              working;
     ::alloc::vec::Vec<TileSlot, SharedAllocator> slots;
-    u32           next_band {};
+    u32                                          next_band {};
 
-    State(Region      input,
-          TileOptions options,
-          bool        windowed,
-          u32         slot_width,
-          u32         slot_height,
-          usize       slot_bytes,
-          usize       capacity,
+    State(Region          input,
+          TileOptions     options,
+          bool            windowed,
+          u32             slot_width,
+          u32             slot_height,
+          usize           slot_bytes,
+          usize           capacity,
           SharedAllocator working)
         : input(rstd::move(input)),
           image(this->input.info()),
@@ -158,8 +158,10 @@ TileCache::TileCache(TileCache&& other) noexcept                    = default;
 auto TileCache::operator=(TileCache&& other) noexcept -> TileCache& = default;
 TileCache::~TileCache()                                             = default;
 
-auto TileCache::make(Region input, TileOptions options, usize max_working_bytes, const SharedAllocator& working)
-    -> ImageResult<TileCache> {
+auto TileCache::make(Region                 input,
+                     TileOptions            options,
+                     usize                  max_working_bytes,
+                     const SharedAllocator& working) -> ImageResult<TileCache> {
     const auto info     = input.info();
     const auto windowed = info.access == Access::ForwardRows || info.access == Access::Windowed;
     const auto width    = windowed ? info.width : rstd::min(options.width, info.width);
@@ -176,15 +178,22 @@ auto TileCache::make(Region input, TileOptions options, usize max_working_bytes,
     const auto capacity =
         rstd::min(rstd::min(grid, windowed ? options.max_bands : options.max_tiles),
                   max_working_bytes / *slot);
-    auto state = Box<State, SharedAllocator>::try_make_in(
-        working.clone(), rstd::move(input), options, windowed, width, height, *pixels, capacity,
-        working.clone());
+    auto state = Box<State, SharedAllocator>::try_make_in(working.clone(),
+                                                          rstd::move(input),
+                                                          options,
+                                                          windowed,
+                                                          width,
+                                                          height,
+                                                          *pixels,
+                                                          capacity,
+                                                          working.clone());
     if (state.is_err()) return Err(Error::Allocation());
     return Ok(TileCache(state.unwrap()));
 }
 
-auto TileCache::make_line_window(Region input, usize max_working_bytes, const SharedAllocator& working)
-    -> ImageResult<TileCache> {
+auto TileCache::make_line_window(Region                 input,
+                                 usize                  max_working_bytes,
+                                 const SharedAllocator& working) -> ImageResult<TileCache> {
     const auto info = input.info();
     const auto stride =
         usize(info.width.to_primitive()).checked_mul(licolor::pixel_bytes(info.pixel_format));

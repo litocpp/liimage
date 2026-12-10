@@ -198,7 +198,7 @@ TEST(GifAnimation, LeavesReaderAtTrailer) {
 
 TEST(GifSource, CanDisableStillDecodeWithoutDisablingAnimation) {
     liimage::Limits limits { .allow_gif_first_frame = false };
-    auto still = liimage::Image::open(animated, limits);
+    auto            still = liimage::Image::open(animated, limits);
     ASSERT_TRUE(still.is_err());
     EXPECT_TRUE(still.unwrap_err().kind() == liimage::ErrorKind::Unsupported);
     auto playback = liimage::Animation::open(animated, limits);
@@ -266,12 +266,13 @@ TEST(GifAnimation, SessionsShareScratchBudgetAndReleaseItOnFailure) {
 TEST(GifAnimation, OnlyRetainedFrameRemainsChargedAfterTrailer) {
     using rstd::alloc::BudgetAllocator;
     using rstd::alloc::SharedAllocator;
-    auto work = BudgetAllocator<>::try_make(usize(128 * 1024)).unwrap();
-    auto output = BudgetAllocator<>::try_make(usize(4096)).unwrap();
-    auto animation =
-        liimage::Animation::open(partial_animation, {},
-                                 { SharedAllocator::make(work.clone()), SharedAllocator::make(output.clone()) })
-            .unwrap();
+    auto work      = BudgetAllocator<>::try_make(usize(128 * 1024)).unwrap();
+    auto output    = BudgetAllocator<>::try_make(usize(4096)).unwrap();
+    auto animation = liimage::Animation::open(partial_animation,
+                                              {},
+                                              { SharedAllocator::make(work.clone()),
+                                                SharedAllocator::make(output.clone()) })
+                         .unwrap();
     {
         auto retained = animation.next_frame().unwrap().unwrap();
         ASSERT_TRUE(animation.next_frame().unwrap().is_some());

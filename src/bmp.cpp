@@ -56,7 +56,8 @@ struct Impl<io::Read, liimage::BmpPayloadInput<Reader>>
 
 namespace liimage
 {
-auto read_bmp_bytes(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& reader, mut_ref<u8[]> output) -> ImageResult<empty> {
+auto read_bmp_bytes(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& reader, mut_ref<u8[]> output)
+    -> ImageResult<empty> {
     auto result = io::read_exact(reader, output);
     if (result.is_err()) return Err(Error::Io(result.unwrap_err()));
     return Ok(empty {});
@@ -81,12 +82,13 @@ auto drain_payload(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& input) -> I
     }
 }
 
-auto bmp_payload(const Bitmap&         bitmap,
-                 Box<dyn<io::Read>, rstd::alloc::SharedAllocator>    input,
-                 Option<io::ReadRange> range,
-                 Limits                limits,
-                 u64                   position,
-                 const SharedAllocator& working) -> ImageResult<Box<dyn<io::Read>, SharedAllocator>> {
+auto bmp_payload(const Bitmap&                                    bitmap,
+                 Box<dyn<io::Read>, rstd::alloc::SharedAllocator> input,
+                 Option<io::ReadRange>                            range,
+                 Limits                                           limits,
+                 u64                                              position,
+                 const SharedAllocator&                           working)
+    -> ImageResult<Box<dyn<io::Read>, SharedAllocator>> {
     const bool exact = bitmap.payload_end != u64();
     const auto end   = exact             ? bitmap.payload_end
                        : range.is_some() ? range->len()
@@ -102,7 +104,8 @@ auto bmp_payload(const Bitmap&         bitmap,
         return Ok(boxed.unwrap());
     }
     auto boxed = Box<dyn<io::Read>, SharedAllocator>::try_make_in(
-        working.clone(), BmpPayloadInput { rstd::move(input), bitmap.pixel_offset - position, count, exact });
+        working.clone(),
+        BmpPayloadInput { rstd::move(input), bitmap.pixel_offset - position, count, exact });
     if (boxed.is_err()) return Err(Error::Allocation());
     return Ok(boxed.unwrap());
 }
@@ -124,20 +127,21 @@ struct EmbeddedBmp : ProducerDefaults {
     auto shrink_on_load(u32 width, u32 height) -> ImageResult<empty> {
         return codec->shrink_on_load(width, height);
     }
-    auto take_pixels(usize limit, const SharedAllocator& output) -> ImageResult<Option<licolor::PixelBuffer>> {
+    auto take_pixels(usize limit, const SharedAllocator& output)
+        -> ImageResult<Option<licolor::PixelBuffer>> {
         return codec->take_pixels(limit, output);
     }
 };
 
 class BmpProducer : public ProducerDefaults {
-    Bitmap                       bitmap_;
-    Limits                       limits_;
-    SharedAllocator              working_;
-    Option<io::ReadRange>        range_;
-    Option<Box<dyn<io::Read>, rstd::alloc::SharedAllocator>>   stream_;
-    Option<licolor::PixelBuffer> pixels_;
-    u64                          position_;
-    u32                          next_row_ {};
+    Bitmap                                                   bitmap_;
+    Limits                                                   limits_;
+    SharedAllocator                                          working_;
+    Option<io::ReadRange>                                    range_;
+    Option<Box<dyn<io::Read>, rstd::alloc::SharedAllocator>> stream_;
+    Option<licolor::PixelBuffer>                             pixels_;
+    u64                                                      position_;
+    u32                                                      next_row_ {};
 
     auto skip_to(u64 offset) -> ImageResult<empty> {
         if (position_ >= offset) return Ok(empty {});
@@ -233,15 +237,16 @@ class BmpProducer : public ProducerDefaults {
         if (pixels_.is_some()) return Ok(empty {});
         if (! limits_.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
         const auto info = bitmap_.info;
-        auto created = raster(info.width, info.height, info.pixel_format, limits_.max_raster_bytes, output);
+        auto       created =
+            raster(info.width, info.height, info.pixel_format, limits_.max_raster_bytes, output);
         if (created.is_err()) return Err(created.unwrap_err());
         auto pixels = created.unwrap();
         if (bitmap_.encoding == BmpEncoding::Dib) {
             auto read = read_bottom_up(pixels);
             if (read.is_err()) return read;
         } else {
-            auto read =
-                decode_bmp_runs(bitmap_, *stream_, pixels.view_mut(), limits_.max_working_bytes, working_);
+            auto read = decode_bmp_runs(
+                bitmap_, *stream_, pixels.view_mut(), limits_.max_working_bytes, working_);
             if (read.is_err()) return read;
             if (bitmap_.payload_end != u64()) {
                 auto done = drain_payload(*stream_);
@@ -255,13 +260,16 @@ class BmpProducer : public ProducerDefaults {
     }
 
 public:
-    BmpProducer(Bitmap                bitmap,
-                Limits                limits,
-                Option<io::ReadRange> range,
-                Box<dyn<io::Read>, rstd::alloc::SharedAllocator>    stream,
-                u64                   position,
-                SharedAllocator       working)
-        : bitmap_(bitmap), limits_(limits), working_(rstd::move(working)), range_(rstd::move(range)),
+    BmpProducer(Bitmap                                           bitmap,
+                Limits                                           limits,
+                Option<io::ReadRange>                            range,
+                Box<dyn<io::Read>, rstd::alloc::SharedAllocator> stream,
+                u64                                              position,
+                SharedAllocator                                  working)
+        : bitmap_(bitmap),
+          limits_(limits),
+          working_(rstd::move(working)),
+          range_(rstd::move(range)),
           position_(position) {
         if (range_.is_none()) {
             stream_             = Some(rstd::move(stream));
@@ -308,7 +316,8 @@ public:
         return skip_to(bitmap_.file_end);
     }
 
-    auto take_pixels(usize limit, const SharedAllocator& output) -> ImageResult<Option<licolor::PixelBuffer>> {
+    auto take_pixels(usize limit, const SharedAllocator& output)
+        -> ImageResult<Option<licolor::PixelBuffer>> {
         if (bitmap_.info.access == Access::Materialize) {
             auto ready = load(output);
             if (ready.is_err()) return Err(ready.unwrap_err());
@@ -323,18 +332,19 @@ auto matches_bmp_signature(slice<u8> prefix) noexcept -> bool {
     return prefix.len() >= usize(2) && prefix[usize(0)] == u8('B') && prefix[usize(1)] == u8('M');
 }
 
-auto open_bmp(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>    input,
-              slice<u8>             prefix,
-              Option<io::ReadRange> range,
-              Limits                limits,
-              const SharedAllocator& working) -> ImageResult<Producer> {
+auto open_bmp(Box<dyn<io::Read>, rstd::alloc::SharedAllocator> input,
+              slice<u8>                                        prefix,
+              Option<io::ReadRange>                            range,
+              Limits                                           limits,
+              const SharedAllocator&                           working) -> ImageResult<Producer> {
     u64  position {};
     auto parsed = read_bitmap(input, prefix, u64(limits.max_input_bytes.to_primitive()), position);
     if (parsed.is_err()) return Err(parsed.unwrap_err());
     auto bitmap = parsed.unwrap();
     if (range.is_some() && bitmap.file_end > range->len()) return Err(unexpected_eof());
     if (bitmap.encoding != BmpEncoding::Dib) {
-        auto payload = bmp_payload(bitmap, rstd::move(input), rstd::move(range), limits, position, working);
+        auto payload =
+            bmp_payload(bitmap, rstd::move(input), rstd::move(range), limits, position, working);
         if (payload.is_err()) return Err(payload.unwrap_err());
         if (bitmap.encoding == BmpEncoding::Png || bitmap.encoding == BmpEncoding::Jpeg) {
             const auto format = bitmap.encoding == BmpEncoding::Png ? Format::Png : Format::Jpeg;
@@ -346,8 +356,13 @@ auto open_bmp(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>    input,
                 return Err(Error::InvalidBmp());
             return make_producer<EmbeddedBmp>(working, rstd::move(codec));
         }
-        return make_producer<BmpProducer>(
-            working, bitmap, limits, Option<io::ReadRange> {}, payload.unwrap(), u64(), working.clone());
+        return make_producer<BmpProducer>(working,
+                                          bitmap,
+                                          limits,
+                                          Option<io::ReadRange> {},
+                                          payload.unwrap(),
+                                          u64(),
+                                          working.clone());
     }
     return make_producer<BmpProducer>(
         working, bitmap, limits, rstd::move(range), rstd::move(input), position, working.clone());

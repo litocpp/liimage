@@ -1,7 +1,8 @@
 #include <rstd/test/gtest.hpp>
 import liimage;
-import lijpeg;
+#if LITO_FEAT_PNG
 import lipng;
+#endif
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -56,6 +57,7 @@ struct Impl<io::Write, ShortWriter> : ImplBase<ShortWriter> {
 
 namespace
 {
+#if LITO_FEAT_PNG
 auto sample_png(u32 width, u32 height, lipng::Interlace interlace) -> lipng::Image {
     lipng::Image image;
     image.header = { width, height, lipng::ColorType::Rgba, u8(8), interlace };
@@ -69,7 +71,9 @@ auto sample_png(u32 width, u32 height, lipng::Interlace interlace) -> lipng::Ima
     }
     return image;
 }
+#endif
 
+#if LITO_FEAT_JPEG
 auto jpeg_with_quantizer() -> Vec<u8> {
     Vec<u8> bytes;
     bytes.extend_from_slice("\xff\xd8\xff\xdb\x00\x43\x00"_bytes);
@@ -91,8 +95,11 @@ auto vertical_jpeg(bool progressive = false) -> Vec<u8> {
     }
     return bytes;
 }
+#endif
+
 } // namespace
 
+#if LITO_FEAT_JPEG
 TEST(ImageRegions, ThumbnailUsesReducedJpegBandsWithinWorkingLimit) {
     auto bytes = jpeg_with_quantizer();
     bytes.extend_from_slice(
@@ -131,6 +138,9 @@ TEST(ImageRegions, ThumbnailUsesReducedJpegBandsWithinWorkingLimit) {
     EXPECT_TRUE(full.unwrap_err().is_Jpeg());
 }
 
+#endif
+
+#if LITO_FEAT_PNG
 TEST(ImageRegions, ShortStreamCropsTallPngWithRowBuffers) {
     auto input      = sample_png(u32(19), u32(700), lipng::Interlace::None);
     auto compressed = lipng::encode(input, { .idat_chunk_bytes = u32(13) });
@@ -246,6 +256,9 @@ TEST(ImageRegions, Rgba8UsesTheOpenedPngMetadataAndPreservesStraightAlpha) {
     }
 }
 
+#endif
+
+#if LITO_FEAT_JPEG
 TEST(ImageRegions, Rgba8EnforcesCombinedProgressiveJpegWorkingBytes) {
     auto bytes  = vertical_jpeg(true);
     auto opened = liimage::Image::open(bytes.as_slice());
@@ -265,6 +278,9 @@ TEST(ImageRegions, Rgba8EnforcesCombinedProgressiveJpegWorkingBytes) {
     EXPECT_TRUE(rejected.unwrap_err().kind() == liimage::ErrorKind::Limit);
 }
 
+#endif
+
+#if LITO_FEAT_PNG
 TEST(ImageRegions, FinishingChecksLateChecksumAndWriterErrors) {
     auto no_sink = lipng::RowEncoder::open({}, u32(1), u32(1), licolor::PixelFormat::Gray8);
     ASSERT_TRUE(no_sink.is_err());
@@ -297,6 +313,9 @@ TEST(ImageRegions, FinishingChecksLateChecksumAndWriterErrors) {
     EXPECT_TRUE(lipng::decode(writer.bytes.as_slice()).is_err());
 }
 
+#endif
+
+#if LITO_FEAT_PNG && LITO_FEAT_JPEG
 TEST(ImageRegions, RandomAccessUsesPreparedProgressiveJpegAndAdam7Decoders) {
     auto jpeg      = vertical_jpeg(true);
     auto jpeg_open = liimage::Image::open(jpeg.as_slice());
@@ -375,6 +394,9 @@ TEST(ImageRegions, BaselineJpegCropsShortReadStripsWithoutMaterializing) {
     EXPECT_EQ(unfinished.flushes, 0u);
 }
 
+#endif
+
+#if LITO_FEAT_PNG
 TEST(ImageRegions, ValidatesRequestsAndWritesPaddedViews) {
     auto input  = sample_png(u32(4), u32(25), lipng::Interlace::None);
     auto bytes  = lipng::encode(input).unwrap();
@@ -405,6 +427,9 @@ TEST(ImageRegions, ValidatesRequestsAndWritesPaddedViews) {
     EXPECT_TRUE(region.finish().is_ok());
 }
 
+#endif
+
+#if LITO_FEAT_JPEG
 TEST(ImageRegions, OwnsAnEncodedByteRangeAndPreservesCmyk) {
     auto jpeg = jpeg_with_quantizer();
     jpeg.extend_from_slice("\xff\xee\x00\x0e"
@@ -434,6 +459,9 @@ TEST(ImageRegions, OwnsAnEncodedByteRangeAndPreservesCmyk) {
     EXPECT_EQ(full.bytes(), "\x80\x80\x80\x80"_bytes);
 }
 
+#endif
+
+#if LITO_FEAT_PNG
 TEST(ImageRegions, CompletesRowEncoderAndReadsPngWithinItsRange) {
     ShortWriter writer;
     auto        sink = dyn<io::Write>::from_ref(writer);
@@ -466,3 +494,5 @@ TEST(ImageRegions, CompletesRowEncoderAndReadsPngWithinItsRange) {
     auto pixels = decoded.unwrap();
     EXPECT_EQ(pixels.bytes(), "\x11\x22"_bytes);
 }
+
+#endif

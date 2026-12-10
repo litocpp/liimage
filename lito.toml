@@ -8,11 +8,44 @@ authors = ["hypengw <hypengwip@gmail.com>"]
 name = "liimage"
 module = "liimage"
 archive = "liimage"
-sources = ["src/lib.cppm", "src/lib.cpp", "src/source.cpp", "src/bmp.cpp", "src/bmp_header.cpp", "src/bmp_runs.cpp", "src/bmp_writer.cpp", "src/resize.cpp", "src/tile.cpp"]
+sources = ["src/lib.cppm", "src/lib.cpp", "src/source.cpp", "src/resize.cpp", "src/tile.cpp"]
+when = [{ condition = "feature.bmp", source-groups = ["bmp-codec"] }]
+
+[features.jpeg]
+default = true
+
+[features.png]
+default = true
+
+[features.gif]
+default = true
+
+[features.webp]
+default = true
+
+[features.bmp]
+default = true
+
+[source-groups.bmp-codec]
+sources = ["src/bmp.cpp", "src/bmp_header.cpp", "src/bmp_runs.cpp", "src/bmp_writer.cpp"]
+
+[source-groups.bmp-tests]
+sources = ["tests/bmp.cpp", "tests/bmp_runs.cpp", "tests/bmp_writer.cpp"]
+
+[source-groups.gif-tests]
+sources = ["tests/gif.cpp"]
+
+[source-groups.webp-tests]
+sources = ["tests/webp.cpp"]
 
 [[test]]
 name = "liimage-tests"
-sources = ["tests/main.cpp", "tests/regions.cpp", "tests/resize.cpp", "tests/tiles.cpp", "tests/bmp.cpp", "tests/bmp_runs.cpp", "tests/bmp_writer.cpp", "tests/webp.cpp", "tests/gif.cpp"]
+sources = ["tests/main.cpp", "tests/features.cpp", "tests/regions.cpp", "tests/resize.cpp", "tests/tiles.cpp"]
+when = [
+  { condition = "feature.bmp", source-groups = ["bmp-tests"] },
+  { condition = "feature.gif", source-groups = ["gif-tests"] },
+  { condition = "feature.webp", source-groups = ["webp-tests"] },
+]
 
 [profile.base]
 safety = true
@@ -22,10 +55,10 @@ rtti = false
 [dependencies]
 rstd-std = { version = "0.1.17", pub = true }
 licolor = { version = "0.1.0", pub = true }
-lipng = { version = "0.1.0" }
-lijpeg = { version = "0.1.0" }
-liwebp = { version = "0.1.0" }
-ligif = { version = "0.1.0" }
+lipng = { version = "0.1.0", condition = "feature.png" }
+lijpeg = { version = "0.1.0", condition = "feature.jpeg" }
+liwebp = { version = "0.1.0", condition = "feature.webp" }
+ligif = { version = "0.1.0", condition = "feature.gif" }
 
 [dev-dependencies]
 rstd-test = { version = "0.1.17" }

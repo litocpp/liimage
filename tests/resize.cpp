@@ -1,6 +1,8 @@
 #include <rstd/test/gtest.hpp>
 import liimage;
+#if LITO_FEAT_PNG
 import lipng;
+#endif
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -18,12 +20,15 @@ auto pixel_image(u32                  width,
     return liimage::Image::from_pixels(rstd::move(pixels), limits).unwrap();
 }
 
+#if LITO_FEAT_PNG
 auto gray_png(u32 height) -> Vec<u8> {
     lipng::Image image;
     image.header = { u32(11), height, lipng::ColorType::Grayscale, u8(8), lipng::Interlace::None };
     for (u32 y {}; y < height; ++y) image.pixels.extend_from_slice("77777777777"_bytes);
     return lipng::encode(image, { .idat_chunk_bytes = u32(13) }).unwrap();
 }
+#endif
+
 } // namespace
 
 TEST(ImageResize, FiltersPixelCentersAcrossCropsAndRepeatedReads) {
@@ -94,6 +99,7 @@ TEST(ImageResize, PreparesNarrowRectanglesWithoutFullWidthScratch) {
     EXPECT_TRUE(evaluation.finish().is_ok());
 }
 
+#if LITO_FEAT_PNG
 TEST(ImageResize, ReducesNonuniformStripsInBothEvaluationModes) {
     const auto pixels =
         "\x13\xc9\x04\xe6\x07\x2c\x5f\x12\x99\xf1\xc9\x0b\x0e\x68\x77\x59\x93"_bytes;
@@ -122,6 +128,8 @@ TEST(ImageResize, ReducesNonuniformStripsInBothEvaluationModes) {
         EXPECT_TRUE(region.finish().is_ok());
     }
 }
+
+#endif
 
 TEST(ImageResize, PremultipliesSixteenBitAlphaBeforeResampling) {
     auto image  = pixel_image(u32(2),
@@ -170,6 +178,7 @@ TEST(ImageResize, ThumbnailFitsBoundsAndKeepsUnchangedPixels) {
     EXPECT_TRUE(empty.unwrap_err().is_InvalidRegion());
 }
 
+#if LITO_FEAT_PNG
 TEST(ImageResize, BoundsVerticalReductionBuffersForPngStrips) {
     liimage::Limits limits;
     limits.max_raster_bytes           = usize(1);
@@ -216,6 +225,9 @@ TEST(ImageResize, BoundsVerticalReductionBuffersForPngStrips) {
     EXPECT_TRUE(limited.unwrap_err().is_LimitExceeded());
 }
 
+#endif
+
+#if LITO_FEAT_PNG && LITO_FEAT_JPEG
 TEST(ImageResize, WritesResizedBaselineJpegAsPng) {
     Vec<u8> jpeg;
     jpeg.extend_from_slice("\xff\xd8\xff\xdb\x00\x43\x00"_bytes);
@@ -245,6 +257,9 @@ TEST(ImageResize, WritesResizedBaselineJpegAsPng) {
     EXPECT_EQ(png.pixels.as_slice(), "\x80\x80\x80\x80\x80"_bytes);
 }
 
+#endif
+
+#if LITO_FEAT_PNG
 TEST(ImageResize, FinishStillValidatesUnreadSourceRows) {
     auto bytes  = gray_png(u32(61));
     auto last   = bytes.len() - usize(1);
@@ -261,3 +276,5 @@ TEST(ImageResize, FinishStillValidatesUnreadSourceRows) {
     ASSERT_TRUE(finished.is_err());
     EXPECT_TRUE(finished.unwrap_err().is_Png());
 }
+
+#endif

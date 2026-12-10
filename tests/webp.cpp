@@ -122,14 +122,16 @@ TEST(WebpSource, MaterializesStaticImage) {
 TEST(WebpSource, MovesPixelsWithoutCopyFromSeparateAllocator) {
     using rstd::alloc::BudgetAllocator;
     using rstd::alloc::SharedAllocator;
-    auto work = BudgetAllocator<>::try_make(usize(128 * 1024)).unwrap();
+    auto work   = BudgetAllocator<>::try_make(usize(128 * 1024)).unwrap();
     auto output = BudgetAllocator<>::try_make(usize(4096)).unwrap();
     auto opened = liimage::Image::open(
-        encoded, {}, { SharedAllocator::make(work.clone()), SharedAllocator::make(output.clone()) });
+        encoded,
+        {},
+        { SharedAllocator::make(work.clone()), SharedAllocator::make(output.clone()) });
     ASSERT_TRUE(opened.is_ok());
     EXPECT_GT(work.statistics().live_bytes, usize());
     {
-        auto pixels = opened.unwrap().materialize_rgba8().unwrap();
+        auto pixels  = opened.unwrap().materialize_rgba8().unwrap();
         auto address = pixels.bytes().as_raw_ptr();
         EXPECT_EQ(work.statistics().live_bytes, usize());
         EXPECT_EQ(output.statistics().live_bytes, rgba.len());

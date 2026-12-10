@@ -1,6 +1,8 @@
 #include <rstd/test/gtest.hpp>
 import liimage;
+#if LITO_FEAT_PNG
 import lipng;
+#endif
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -38,6 +40,7 @@ auto gray_pixels(u32 width, u32 height) -> licolor::PixelBuffer {
     return pixels;
 }
 
+#if LITO_FEAT_PNG
 auto gray_png(const licolor::PixelBuffer& pixels,
               lipng::Interlace            interlace = lipng::Interlace::None) -> Vec<u8> {
     lipng::Image image;
@@ -47,7 +50,9 @@ auto gray_png(const licolor::PixelBuffer& pixels,
     image.pixels.extend_from_slice(pixels.bytes());
     return lipng::encode(image, { .idat_chunk_bytes = u32(7) }).unwrap();
 }
+#endif
 
+#if LITO_FEAT_JPEG
 auto gray_jpeg() -> Vec<u8> {
     Vec<u8> bytes;
     bytes.extend_from_slice("\xff\xd8\xff\xdb\x00\x43\x00"_bytes);
@@ -57,6 +62,7 @@ auto gray_jpeg() -> Vec<u8> {
         "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x29\x69\x69\x6b\xff\xd9"_bytes);
     return bytes;
 }
+#endif
 
 void expect_rect(liimage::Region& region, liimage::Rect rect, licolor::PixelView pixels) {
     auto scratch =
@@ -114,6 +120,7 @@ TEST(ImageTiles, RandomRectanglesSpanTilesAndReuseCapacity) {
     EXPECT_EQ(region.first_available_row(), u32(5));
 }
 
+#if LITO_FEAT_PNG
 TEST(ImageTiles, WindowedPngReusesRowsAndRecoversAfterEviction) {
     auto            expected = gray_pixels(u32(7), u32(21));
     auto            bytes    = gray_png(expected);
@@ -166,6 +173,8 @@ TEST(ImageTiles, WindowedPngReusesRowsAndRecoversAfterEviction) {
     EXPECT_EQ(region.first_available_row(), u32(21));
 }
 
+#endif
+
 TEST(ImageTiles, WorkingLimitReducesCapacityAndRejectsAnOversizedSlot) {
     const liimage::Rect first { u32(), u32(), u32(3), u32(2) };
     auto                expected = gray_pixels(u32(7), u32(5));
@@ -198,6 +207,7 @@ TEST(ImageTiles, WorkingLimitReducesCapacityAndRejectsAnOversizedSlot) {
     EXPECT_TRUE(rejected.unwrap_err().is_LimitExceeded());
 }
 
+#if LITO_FEAT_JPEG
 TEST(ImageTiles, JpegRectanglesCrossMcuAndTileBoundaries) {
     auto            jpeg = gray_jpeg();
     liimage::Limits limits;
@@ -239,6 +249,9 @@ TEST(ImageTiles, JpegRectanglesCrossMcuAndTileBoundaries) {
     EXPECT_EQ(position, jpeg.len());
 }
 
+#endif
+
+#if LITO_FEAT_PNG
 TEST(ImageTiles, ComposesWithCropResizeAndPngWriter) {
     auto                       input = gray_pixels(u32(7), u32(11));
     auto                       png   = gray_png(input);
@@ -349,6 +362,9 @@ TEST(ImageTiles, PreservesMaterializeFallbackAndLateStreamErrors) {
     EXPECT_EQ(pending.tile_buffer_bytes(), usize());
 }
 
+#endif
+
+#if LITO_FEAT_JPEG
 TEST(ImageTiles, ReleasesWindowWhenTheFirstBandFails) {
     auto bytes   = gray_jpeg();
     auto encoded = bytes.as_slice().subslice(usize(), bytes.len() - usize(6));
@@ -365,6 +381,8 @@ TEST(ImageTiles, ReleasesWindowWhenTheFirstBandFails) {
     ASSERT_TRUE(done.is_err());
     EXPECT_TRUE(done.unwrap_err().is_InvalidState());
 }
+
+#endif
 
 TEST(ImageTiles, ValidatesOptionsAndEnumeratesRegionsWithoutCaching) {
     const liimage::TileOptions invalid[] {

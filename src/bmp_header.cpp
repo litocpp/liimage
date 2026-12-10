@@ -86,12 +86,12 @@ auto set_extent(Bitmap& bmp, u64 declared, unsigned compressed_size, u64 limit)
     return Ok(empty {});
 }
 
-auto read_palette(Bitmap&             bmp,
+auto read_palette(Bitmap&                                           bmp,
                   Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& reader,
-                  u64&                position,
-                  unsigned            declared_colors,
-                  bool                core,
-                  bool                os2) -> ImageResult<empty> {
+                  u64&                                              position,
+                  unsigned                                          declared_colors,
+                  bool                                              core,
+                  bool                                              os2) -> ImageResult<empty> {
     const auto entry_size = core ? 3u : 4u;
     const auto max_colors = 1u << bmp.bits;
     const auto available  = (bmp.pixel_offset - position).to_primitive() / entry_size;
@@ -116,12 +116,12 @@ auto read_palette(Bitmap&             bmp,
     return Ok(empty {});
 }
 
-auto read_masks(Bitmap&             bmp,
+auto read_masks(Bitmap&                                           bmp,
                 Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& reader,
-                u64&                position,
-                slice<u8>           data,
-                unsigned            dib_size,
-                unsigned            compression) -> ImageResult<empty> {
+                u64&                                              position,
+                slice<u8>                                         data,
+                unsigned                                          dib_size,
+                unsigned compression) -> ImageResult<empty> {
     const auto         bits = bmp.bits;
     array<unsigned, 4> values { 0xff0000u, 0x00ff00u, 0x0000ffu, 0u };
     if (bits == 16) {
@@ -171,8 +171,10 @@ auto read_masks(Bitmap&             bmp,
 }
 } // namespace
 
-auto read_bitmap(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& reader, slice<u8> prefix, u64 limit, u64& position)
-    -> ImageResult<Bitmap> {
+auto read_bitmap(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& reader,
+                 slice<u8>                                         prefix,
+                 u64                                               limit,
+                 u64& position) -> ImageResult<Bitmap> {
     constexpr usize fixed_prefix(18);
     if (limit < u64(fixed_prefix.to_primitive())) return Err(Error::LimitExceeded());
     if (prefix.len() > fixed_prefix) return Err(Error::InvalidBmp());

@@ -7,6 +7,7 @@ namespace liimage
 {
 namespace
 {
+#if LITO_FEAT_JPEG
 auto source_info(const lijpeg::StreamDecoder& decoder) noexcept -> ImageInfo {
     const auto info = decoder.output_info();
     return { info.width,
@@ -18,34 +19,8 @@ auto source_info(const lijpeg::StreamDecoder& decoder) noexcept -> ImageInfo {
              { .has_icc_profile = info.has_icc_profile } };
 }
 
-auto source_info(const lipng::StreamDecoder& decoder) noexcept -> ImageInfo {
-    const auto& info = decoder.info();
-    return { .width        = info.width,
-             .height       = info.height,
-             .pixel_format = decoder.pixel_format(),
-             .format       = Format::Png,
-             .access       = info.interlace == lipng::Interlace::None ? Access::ForwardRows
-                                                                      : Access::Materialize,
-             .metadata     = { info.srgb,
-                               info.has_icc_profile,
-                               info.has_gamma_or_chromaticities,
-                               info.animated } };
-}
-
 auto source_error(lijpeg::Error error) -> Error {
     return Error::Jpeg(rstd::move(error));
-}
-
-auto source_error(lipng::Error error) -> Error {
-    return Error::Png(rstd::move(error));
-}
-
-auto source_error(liwebp::Error error) -> Error {
-    return Error::Webp(rstd::move(error));
-}
-
-auto source_error(ligif::Error error) -> Error {
-    return Error::Gif(rstd::move(error));
 }
 
 auto decode_pixels(lijpeg::StreamDecoder decoder, usize, const SharedAllocator& pixels)
@@ -53,15 +28,6 @@ auto decode_pixels(lijpeg::StreamDecoder decoder, usize, const SharedAllocator& 
     auto decoded = rstd::move(decoder).decode(pixels.clone());
     if (decoded.is_err()) return Err(source_error(decoded.unwrap_err()));
     return Ok(rstd::move(decoded.unwrap().pixels));
-}
-
-auto decode_pixels(lipng::StreamDecoder decoder, usize limit, const SharedAllocator& pixels)
-    -> ImageResult<licolor::PixelBuffer> {
-    auto decoded = rstd::move(decoder).decode();
-    if (decoded.is_err()) return Err(source_error(decoded.unwrap_err()));
-    auto expanded = lipng::to_pixels(decoded.unwrap(), limit, pixels.clone());
-    if (expanded.is_err()) return Err(source_error(expanded.unwrap_err()));
-    return Ok(expanded.unwrap());
 }
 
 auto jpeg_thumbnail_scale(ImageInfo source, u32 width, u32 height) noexcept -> lijpeg::Scale {
@@ -81,11 +47,54 @@ auto configure_thumbnail(lijpeg::StreamDecoder& decoder, ImageInfo& info, u32 wi
     info = source_info(decoder);
     return Ok(empty {});
 }
+#endif
+
+#if LITO_FEAT_PNG
+auto source_info(const lipng::StreamDecoder& decoder) noexcept -> ImageInfo {
+    const auto& info = decoder.info();
+    return { .width        = info.width,
+             .height       = info.height,
+             .pixel_format = decoder.pixel_format(),
+             .format       = Format::Png,
+             .access       = info.interlace == lipng::Interlace::None ? Access::ForwardRows
+                                                                      : Access::Materialize,
+             .metadata     = { info.srgb,
+                               info.has_icc_profile,
+                               info.has_gamma_or_chromaticities,
+                               info.animated } };
+}
+
+auto source_error(lipng::Error error) -> Error {
+    return Error::Png(rstd::move(error));
+}
+
+auto decode_pixels(lipng::StreamDecoder decoder, usize limit, const SharedAllocator& pixels)
+    -> ImageResult<licolor::PixelBuffer> {
+    auto decoded = rstd::move(decoder).decode();
+    if (decoded.is_err()) return Err(source_error(decoded.unwrap_err()));
+    auto expanded = lipng::to_pixels(decoded.unwrap(), limit, pixels.clone());
+    if (expanded.is_err()) return Err(source_error(expanded.unwrap_err()));
+    return Ok(expanded.unwrap());
+}
 
 auto configure_thumbnail(lipng::StreamDecoder&, ImageInfo&, u32, u32) -> ImageResult<empty> {
     return Ok(empty {});
 }
+#endif
 
+#if LITO_FEAT_WEBP
+auto source_error(liwebp::Error error) -> Error {
+    return Error::Webp(rstd::move(error));
+}
+#endif
+
+#if LITO_FEAT_GIF
+auto source_error(ligif::Error error) -> Error {
+    return Error::Gif(rstd::move(error));
+}
+#endif
+
+#if LITO_FEAT_PNG || LITO_FEAT_JPEG
 template<typename Decoder>
 class CodecSource : public ProducerDefaults {
     ImageInfo                    info_;
@@ -117,7 +126,8 @@ class CodecSource : public ProducerDefaults {
         if (rect.x != u32() || rect.width != info_.width || rect.y < next_row_)
             return Err(Error::UnsupportedAccess());
         if (next_row_ < rect.y && discard_.is_none()) {
-            auto made = raster(info_.width, u32(1), info_.pixel_format, limits_.max_working_bytes, working_);
+            auto made = raster(
+                info_.width, u32(1), info_.pixel_format, limits_.max_working_bytes, working_);
             if (made.is_err()) return Err(made.unwrap_err());
             discard_ = Some(made.unwrap());
         }
@@ -136,7 +146,9 @@ class CodecSource : public ProducerDefaults {
 
 public:
     explicit CodecSource(Decoder decoder, Limits limits, SharedAllocator working)
-        : info_(source_info(decoder)), limits_(limits), working_(rstd::move(working)),
+        : info_(source_info(decoder)),
+          limits_(limits),
+          working_(rstd::move(working)),
           decoder_(Some(rstd::move(decoder))) {}
 
     auto status() const -> ProducerStatus { return { .image = info_, .first_row = next_row_ }; }
@@ -162,7 +174,8 @@ public:
         return configure_thumbnail(*decoder_, info_, width, height);
     }
 
-    auto take_pixels(usize limit, const SharedAllocator& output) -> ImageResult<Option<licolor::PixelBuffer>> {
+    auto take_pixels(usize limit, const SharedAllocator& output)
+        -> ImageResult<Option<licolor::PixelBuffer>> {
         if (info_.access == Access::ForwardRows) return Ok(Option<licolor::PixelBuffer> {});
         auto ready = load_pixels(output);
         if (ready.is_err()) return Err(ready.unwrap_err());
@@ -172,6 +185,7 @@ public:
 
     auto reserve_working_bytes(usize bytes) -> ImageResult<empty> {
         if (decoder_.is_none()) return Ok(empty {});
+#if LITO_FEAT_PNG
         if constexpr (rstd::mtp::same_as<Decoder, lipng::StreamDecoder>) {
             if (info_.access == Access::Materialize) {
                 // The expanded raster is produced while the packed PNG pixels are still owned.
@@ -182,12 +196,16 @@ public:
                 bytes = *total;
             }
         }
+#endif
         auto reserved = decoder_->reserve_working_bytes(bytes);
         if (reserved.is_err()) return Err(source_error(reserved.unwrap_err()));
         return Ok(empty {});
     }
 };
 
+#endif
+
+#if LITO_FEAT_GIF || LITO_FEAT_WEBP
 template<typename Decoder>
 class MaterializedSource : public ProducerDefaults {
     ImageInfo                    info_;
@@ -207,7 +225,10 @@ class MaterializedSource : public ProducerDefaults {
     }
 
 public:
-    MaterializedSource(Decoder decoder, Format format, bool allow_materialize, SharedAllocator working)
+    MaterializedSource(Decoder         decoder,
+                       Format          format,
+                       bool            allow_materialize,
+                       SharedAllocator working)
         : info_ { decoder.info().width,
                   decoder.info().height,
                   decoder.info().pixel_format(),
@@ -229,7 +250,8 @@ public:
 
     auto finish() -> ImageResult<empty> { return load_pixels(working_); }
 
-    auto take_pixels(usize limit, const SharedAllocator& output) -> ImageResult<Option<licolor::PixelBuffer>> {
+    auto take_pixels(usize limit, const SharedAllocator& output)
+        -> ImageResult<Option<licolor::PixelBuffer>> {
         auto ready = load_pixels(output);
         if (ready.is_err()) return Err(ready.unwrap_err());
         if (pixels_->bytes().len() > limit) return Err(Error::LimitExceeded());
@@ -237,12 +259,23 @@ public:
     }
 };
 
-using BufferedSource = rstd::io::BufReader<Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>, SharedAllocator>;
-constexpr usize image_prefix_bytes(8), webp_prefix_bytes(12);
+#endif
 
-auto make_buffered_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits, const SharedAllocator& working)
-    -> ImageResult<BufferedSource> {
-    const auto capacity = rstd::min(webp_prefix_bytes, limits.max_input_bytes);
+#if LITO_FEAT_PNG || LITO_FEAT_JPEG || LITO_FEAT_BMP || LITO_FEAT_GIF || LITO_FEAT_WEBP
+using BufferedSource =
+    rstd::io::BufReader<Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>, SharedAllocator>;
+constexpr usize image_prefix_bytes(8);
+#if LITO_FEAT_WEBP
+constexpr usize webp_prefix_bytes(12);
+constexpr auto  source_prefix_bytes = webp_prefix_bytes;
+#else
+constexpr auto source_prefix_bytes = image_prefix_bytes;
+#endif
+
+auto make_buffered_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
+                          Limits                                                 limits,
+                          const SharedAllocator& working) -> ImageResult<BufferedSource> {
+    const auto capacity = rstd::min(source_prefix_bytes, limits.max_input_bytes);
     if (limits.account_fixed_working_bytes && capacity > limits.max_working_bytes)
         return Err(Error::LimitExceeded());
     auto source = BufferedSource::try_make_in(rstd::move(input), working.clone(), capacity);
@@ -250,6 +283,9 @@ auto make_buffered_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>
     return Ok(source.unwrap());
 }
 
+#endif
+
+#if LITO_FEAT_GIF || LITO_FEAT_WEBP
 template<typename Decoder, typename... Args>
 auto open_prefixed_decoder(BufferedSource reader, Limits limits, Args&&... args)
     -> ImageResult<Decoder> {
@@ -267,20 +303,32 @@ auto open_prefixed_decoder(BufferedSource reader, Limits limits, Args&&... args)
 }
 
 template<typename Decoder>
-auto open_materialized_source(BufferedSource reader, Format format, Limits limits, const SharedAllocator& working)
-    -> ImageResult<Producer> {
+auto open_materialized_source(BufferedSource         reader,
+                              Format                 format,
+                              Limits                 limits,
+                              const SharedAllocator& working) -> ImageResult<Producer> {
     auto opened = open_prefixed_decoder<Decoder>(rstd::move(reader), limits, working.clone());
     if (opened.is_err()) return Err(opened.unwrap_err());
     return make_producer<MaterializedSource<Decoder>>(
         working, opened.unwrap(), format, limits.allow_full_decode_fallback, working.clone());
 }
-auto animation_disposal(Disposal disposal) noexcept -> Disposal {
-    return disposal;
+#if LITO_FEAT_GIF
+auto animation_disposal(ligif::Disposal disposal) noexcept -> Disposal {
+    switch (disposal) {
+    case ligif::Disposal::Unspecified: return Disposal::Unspecified;
+    case ligif::Disposal::Keep: return Disposal::Keep;
+    case ligif::Disposal::Background: return Disposal::Background;
+    case ligif::Disposal::Previous: return Disposal::Previous;
+    }
+    return Disposal::Unspecified;
 }
+#endif
 
+#if LITO_FEAT_WEBP
 auto animation_disposal(liwebp::Disposal disposal) noexcept -> Disposal {
     return disposal == liwebp::Disposal::Background ? Disposal::Background : Disposal::Keep;
 }
+#endif
 
 template<typename Decoder>
 auto read_animation_frame(Decoder&                decoder,
@@ -303,8 +351,10 @@ auto read_animation_frame(Decoder&                decoder,
                               metadata.delay_ms,
                               animation_disposal(metadata.disposal) })));
 }
+#endif
 } // namespace
 
+#if LITO_FEAT_GIF || LITO_FEAT_WEBP
 Animation::Animation(Decoder decoder, Limits limits, DecodeAllocators allocators) noexcept
     : decoder_(Some(rstd::move(decoder))), limits_(limits), allocators_(rstd::move(allocators)) {
 }
@@ -321,6 +371,10 @@ auto Animation::operator=(Animation&& other) noexcept -> Animation& {
     }
     return *this;
 }
+#else
+Animation::Animation(Animation&&) noexcept                    = default;
+auto Animation::operator=(Animation&&) noexcept -> Animation& = default;
+#endif
 Animation::~Animation() = default;
 
 auto Animation::open(slice<u8> bytes, Limits limits, DecodeAllocators allocators)
@@ -329,15 +383,16 @@ auto Animation::open(slice<u8> bytes, Limits limits, DecodeAllocators allocators
     return open(rstd::io::Cursor(bytes), limits, rstd::move(allocators));
 }
 
-auto Animation::open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
-                     Limits                                                 limits,
+auto Animation::open(Box<dyn<rstd::io::Read>, SharedAllocator> input,
+                     Limits                                    limits,
                      DecodeAllocators allocators) -> ImageResult<Animation> {
-    const auto request = rstd::min(image_prefix_bytes, limits.max_input_bytes);
-    if (request == usize()) return Err(Error::LimitExceeded());
+    if (limits.max_input_bytes == usize()) return Err(Error::LimitExceeded());
+#if LITO_FEAT_GIF || LITO_FEAT_WEBP
     auto made = make_buffered_source(rstd::move(input), limits, allocators.working);
     if (made.is_err()) return Err(made.unwrap_err());
     auto reader = made.unwrap();
-    auto peeked = reader.peek_prefix(request);
+#if LITO_FEAT_GIF
+    auto peeked = reader.peek_prefix(rstd::min(image_prefix_bytes, limits.max_input_bytes));
     if (peeked.is_err()) return Err(Error::Io(peeked.unwrap_err()));
     if (ligif::matches_signature(peeked.unwrap())) {
         if (! limits.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
@@ -349,68 +404,100 @@ auto Animation::open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> inpu
         return Ok(Animation(
             Decoder::with<Format::Gif>(decoder.unwrap()), limits, rstd::move(allocators)));
     }
-
-    const auto webp_request = rstd::min(webp_prefix_bytes, limits.max_input_bytes);
-    auto       webp_peeked  = reader.peek_prefix(webp_request);
-    if (webp_peeked.is_err()) return Err(Error::Io(webp_peeked.unwrap_err()));
-    const auto prefix = webp_peeked.unwrap();
-    if (! liwebp::matches_signature(prefix)) {
-        if (webp_request < webp_prefix_bytes && prefix.len() == webp_request)
-            return Err(Error::LimitExceeded());
-        return Err(Error::UnknownFormat());
+#endif
+#if LITO_FEAT_WEBP
+    const auto request     = rstd::min(webp_prefix_bytes, limits.max_input_bytes);
+    auto       peeked_webp = reader.peek_prefix(request);
+    if (peeked_webp.is_err()) return Err(Error::Io(peeked_webp.unwrap_err()));
+    const auto prefix = peeked_webp.unwrap();
+    if (liwebp::matches_signature(prefix)) {
+        if (! limits.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
+        auto opened = open_prefixed_decoder<liwebp::AnimationDecoder>(
+            rstd::move(reader), limits, allocators.working.clone());
+        if (opened.is_err()) return Err(opened.unwrap_err());
+        return Ok(Animation(
+            Decoder::with<Format::Webp>(opened.unwrap()), limits, rstd::move(allocators)));
     }
-    if (! limits.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
-    auto opened = open_prefixed_decoder<liwebp::AnimationDecoder>(
-        rstd::move(reader), limits, allocators.working.clone());
-    if (opened.is_err()) return Err(opened.unwrap_err());
-    return Ok(
-        Animation(Decoder::with<Format::Webp>(opened.unwrap()), limits, rstd::move(allocators)));
+    if (request < webp_prefix_bytes && prefix.len() == request) return Err(Error::LimitExceeded());
+#endif
+#endif
+    return Err(Error::UnknownFormat());
 }
 
 auto Animation::info() const noexcept -> ImageInfo {
-    if (decoder_.is_none()) return {};
-    if (decoder_->is<Format::Gif>()) {
-        const auto header = decoder_->as<Format::Gif>().info();
-        return { header.width, header.height, header.pixel_format(), Format::Gif, Access::Random };
+#if LITO_FEAT_GIF || LITO_FEAT_WEBP
+    if (decoder_.is_some()) {
+        return decoder_->visit(
+            []<auto format>(rstd::choice_tag<format>, const auto& decoder) -> ImageInfo {
+                const auto header = decoder.info();
+                return { header.width,
+                         header.height,
+                         header.pixel_format(),
+                         format,
+                         Access::Random,
+                         false,
+                         { .animated = format == Format::Webp } };
+            });
     }
-    const auto header = decoder_->as<Format::Webp>().info();
-    return { header.width,   header.height, header.pixel_format(), Format::Webp,
-             Access::Random, false,         { .animated = true } };
+#endif
+    return {};
 }
 
 auto Animation::loop_count() const noexcept -> u32 {
-    if (decoder_.is_none()) return u32(1);
-    return decoder_->is<Format::Gif>() ? decoder_->as<Format::Gif>().loop_count()
-                                       : decoder_->as<Format::Webp>().loop_count();
+#if LITO_FEAT_GIF || LITO_FEAT_WEBP
+    if (decoder_.is_some())
+        return decoder_->visit([](auto, const auto& decoder) {
+            return decoder.loop_count();
+        });
+#endif
+    return u32(1);
 }
 
 auto Animation::next_frame() -> ImageResult<Option<AnimationFrame>> {
-    if (decoder_.is_none()) return Err(Error::InvalidState());
-    auto frame =
-        decoder_->is<Format::Gif>()
-            ? read_animation_frame(decoder_->as<Format::Gif>(), Format::Gif, limits_, allocators_)
-            : read_animation_frame(
-                  decoder_->as<Format::Webp>(), Format::Webp, limits_, allocators_);
-    if (frame.is_err()) decoder_ = None();
-    return frame;
+#if LITO_FEAT_GIF || LITO_FEAT_WEBP
+    if (decoder_.is_some()) {
+        auto frame = decoder_->visit_mut([&]<auto format>(rstd::choice_tag<format>, auto& decoder) {
+            return read_animation_frame(decoder, format, limits_, allocators_);
+        });
+        if (frame.is_err()) decoder_ = None();
+        return frame;
+    }
+#endif
+    return Err(Error::InvalidState());
 }
 
-auto open_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits, const SharedAllocator& working,
-                 Option<rstd::io::ReadRange> range)
-    -> ImageResult<Producer> {
-    const auto request = rstd::min(image_prefix_bytes, limits.max_input_bytes);
-    if (request == usize()) return Err(Error::LimitExceeded());
+auto open_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
+                 Limits                                                 limits,
+                 const SharedAllocator&                                 working,
+                 Option<rstd::io::ReadRange> range) -> ImageResult<Producer> {
+    if (limits.max_input_bytes == usize()) return Err(Error::LimitExceeded());
+#if LITO_FEAT_PNG || LITO_FEAT_JPEG || LITO_FEAT_BMP || LITO_FEAT_GIF || LITO_FEAT_WEBP
     auto made = make_buffered_source(rstd::move(input), limits, working);
     if (made.is_err()) return Err(made.unwrap_err());
     auto reader = made.unwrap();
-    auto peeked = reader.peek_prefix(request);
+    auto peeked = reader.peek_prefix(rstd::min(image_prefix_bytes, limits.max_input_bytes));
     if (peeked.is_err()) return Err(Error::Io(peeked.unwrap_err()));
     const auto prefix = peeked.unwrap();
 
-    const auto is_png  = lipng::matches_signature(prefix);
-    const auto is_jpeg = lijpeg::matches_signature(prefix);
-    if (limits.png_jpeg_only && ! is_png && ! is_jpeg) return Err(Error::UnknownFormat());
+#if LITO_FEAT_PNG || LITO_FEAT_JPEG
+    Option<Format> format;
+#if LITO_FEAT_PNG
+    if (lipng::matches_signature(prefix)) format = Some(Format::Png);
+#endif
+#if LITO_FEAT_JPEG
+    if (lijpeg::matches_signature(prefix)) format = Some(Format::Jpeg);
+#endif
+    if (format.is_some()) {
+        if (limits.account_fixed_working_bytes) limits.max_working_bytes -= reader.capacity();
+        auto buffered = Box<dyn<rstd::io::Read>, SharedAllocator>::try_make_in(working.clone(),
+                                                                               rstd::move(reader));
+        if (buffered.is_err()) return Err(Error::Allocation());
+        return open_codec_source(buffered.unwrap(), *format, limits, working);
+    }
+#endif
+    if (limits.png_jpeg_only) return Err(Error::UnknownFormat());
 
+#if LITO_FEAT_BMP
     if (matches_bmp_signature(prefix)) {
         array<u8, 8> saved {};
         const auto   count = prefix.len();
@@ -418,38 +505,38 @@ auto open_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, L
         return open_bmp(rstd::move(reader).into_inner(),
                         saved.as_slice().subslice(usize(), count),
                         rstd::move(range),
-                        limits, working);
+                        limits,
+                        working);
     }
+#endif
+#if LITO_FEAT_GIF
     if (ligif::matches_signature(prefix)) {
         if (! limits.allow_gif_first_frame) return Err(Error::UnsupportedAccess());
         return open_materialized_source<ligif::StreamDecoder>(
             rstd::move(reader), Format::Gif, limits, working);
     }
-
-    if (! is_png && ! is_jpeg) {
-        const auto webp_request = rstd::min(webp_prefix_bytes, limits.max_input_bytes);
-        auto       webp_peeked  = reader.peek_prefix(webp_request);
-        if (webp_peeked.is_err()) return Err(Error::Io(webp_peeked.unwrap_err()));
-        const auto webp_prefix = webp_peeked.unwrap();
-        if (! liwebp::matches_signature(webp_prefix)) {
-            if (webp_request < webp_prefix_bytes && webp_prefix.len() == webp_request)
-                return Err(Error::LimitExceeded());
-            return Err(Error::UnknownFormat());
-        }
-
+#endif
+#if LITO_FEAT_WEBP
+    const auto request     = rstd::min(webp_prefix_bytes, limits.max_input_bytes);
+    auto       peeked_webp = reader.peek_prefix(request);
+    if (peeked_webp.is_err()) return Err(Error::Io(peeked_webp.unwrap_err()));
+    const auto webp_prefix = peeked_webp.unwrap();
+    if (liwebp::matches_signature(webp_prefix)) {
         return open_materialized_source<liwebp::StreamDecoder>(
             rstd::move(reader), Format::Webp, limits, working);
     }
-
-    if (limits.account_fixed_working_bytes) limits.max_working_bytes -= reader.capacity();
-    auto buffered = Box<dyn<rstd::io::Read>, SharedAllocator>::try_make_in(working.clone(),
-                                                                          rstd::move(reader));
-    if (buffered.is_err()) return Err(Error::Allocation());
-    return open_codec_source(buffered.unwrap(), is_png ? Format::Png : Format::Jpeg, limits, working);
+    if (request < webp_prefix_bytes && webp_prefix.len() == request)
+        return Err(Error::LimitExceeded());
+#endif
+#endif
+    return Err(Error::UnknownFormat());
 }
 
-auto open_codec_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Format format, Limits limits, const SharedAllocator& working)
-    -> ImageResult<Producer> {
+auto open_codec_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
+                       Format                                                 format,
+                       Limits                                                 limits,
+                       const SharedAllocator& working) -> ImageResult<Producer> {
+#if LITO_FEAT_PNG
     if (format == Format::Png) {
         auto opened = lipng::StreamDecoder::open(
             rstd::move(input),
@@ -458,19 +545,29 @@ auto open_codec_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> in
               .max_chunks                  = limits.max_png_chunks,
               .inspect_animation           = true,
               .account_fixed_working_bytes = limits.account_fixed_working_bytes },
-            limits.max_working_bytes, working.clone());
+            limits.max_working_bytes,
+            working.clone());
         if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
-        return make_producer<CodecSource<lipng::StreamDecoder>>(working, opened.unwrap(), limits, working.clone());
+        return make_producer<CodecSource<lipng::StreamDecoder>>(
+            working, opened.unwrap(), limits, working.clone());
     }
-    auto opened = lijpeg::StreamDecoder::open(
-        rstd::move(input),
-        { .max_input_bytes             = limits.max_input_bytes,
-          .max_coefficient_bytes       = limits.max_jpeg_coefficient_bytes,
-          .max_output_bytes            = limits.max_raster_bytes,
-          .require_eof                 = limits.require_jpeg_eof,
-          .account_fixed_working_bytes = limits.account_fixed_working_bytes },
-        limits.max_working_bytes, working.clone());
-    if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
-    return make_producer<CodecSource<lijpeg::StreamDecoder>>(working, opened.unwrap(), limits, working.clone());
+#endif
+#if LITO_FEAT_JPEG
+    if (format == Format::Jpeg) {
+        auto opened = lijpeg::StreamDecoder::open(
+            rstd::move(input),
+            { .max_input_bytes             = limits.max_input_bytes,
+              .max_coefficient_bytes       = limits.max_jpeg_coefficient_bytes,
+              .max_output_bytes            = limits.max_raster_bytes,
+              .require_eof                 = limits.require_jpeg_eof,
+              .account_fixed_working_bytes = limits.account_fixed_working_bytes },
+            limits.max_working_bytes,
+            working.clone());
+        if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
+        return make_producer<CodecSource<lijpeg::StreamDecoder>>(
+            working, opened.unwrap(), limits, working.clone());
+    }
+#endif
+    return Err(Error::UnsupportedFormat(format));
 }
 } // namespace liimage

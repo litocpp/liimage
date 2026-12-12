@@ -92,6 +92,21 @@ TEST(WebpAnimation, ExposesFramesAsIndependentImages) {
     EXPECT_EQ(row.as_slice(), "\x12\x22\xab\x80\x12\x22\xab\x80"_bytes);
 }
 
+TEST(WebpAnimation, PublishesTrailingMetadataWhenAnimationEnds) {
+    Vec<u8> input;
+    input.extend_from_slice(animated);
+    input.extend_from_slice("XMP \x03\0\0\0abc\0"_bytes);
+    input[4_usize]  = 0x94_u8;
+    input[20_usize] = 0x16_u8;
+    auto metadata   = limediameta::Metadata::collect().unwrap();
+    auto animation  = liimage::Animation::open(input.as_slice(), { .metadata = metadata }).unwrap();
+    EXPECT_TRUE(metadata.bytes(limediameta::PacketKind::Xmp).is_none());
+    EXPECT_TRUE(animation.next_frame().unwrap().is_some());
+    EXPECT_TRUE(animation.next_frame().unwrap().is_some());
+    EXPECT_TRUE(animation.next_frame().unwrap().is_none());
+    EXPECT_EQ(metadata.bytes(limediameta::PacketKind::Xmp).unwrap(), "abc"_bytes);
+}
+
 TEST(WebpAnimation, PreservesStillEntryAndDecodePolicy) {
     auto still = liimage::Image::open(animated);
     ASSERT_TRUE(still.is_err());

@@ -3,6 +3,7 @@ module;
 export module liimage;
 export import rstd;
 export import licolor;
+export import limediameta;
 #if LITO_FEAT_JXL
 import lijxl;
 #endif
@@ -153,6 +154,8 @@ struct Limits {
     bool account_fixed_working_bytes = false;
     // Disable still-image access to GIF when the caller will use Animation instead.
     bool allow_gif_first_frame = true;
+    // Keep a Metadata::collect() handle for the source packets. Trailing packets appear at EOF.
+    limediameta::Metadata metadata {};
 };
 
 using rstd::alloc::SharedAllocator;

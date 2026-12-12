@@ -292,7 +292,8 @@ auto open_jxl(BufferedSource reader, Limits limits, const SharedAllocator& worki
     auto decoded = lijxl::Decoder::open_stream(rstd::move(reader),
                                                { .max_input_bytes   = limits.max_input_bytes,
                                                  .max_output_bytes  = limits.max_raster_bytes,
-                                                 .max_working_bytes = limits.max_working_bytes },
+                                                 .max_working_bytes = limits.max_working_bytes,
+                                                 .metadata          = limits.metadata },
                                                working.clone(),
                                                { .extra_planes = false });
     if (decoded.is_err()) return Err(Error::Jxl(decoded.unwrap_err()));
@@ -381,11 +382,12 @@ auto open_prefixed_decoder(BufferedSource reader, Limits limits, Args&&... args)
     const auto    buffered = reader.buffer();
     const auto    count    = buffered.len();
     rstd::slice_::copy_from_slice(saved.as_mut_slice().subslice(usize(), count), buffered);
-    auto opened = Decoder::open_with_prefix(rstd::move(reader).into_inner(),
-                                            saved.as_slice().subslice(usize(), count),
-                                            { limits.max_input_bytes, limits.max_raster_bytes },
-                                            limits.max_working_bytes,
-                                            rstd::forward<Args>(args)...);
+    auto opened = Decoder::open_with_prefix(
+        rstd::move(reader).into_inner(),
+        saved.as_slice().subslice(usize(), count),
+        { limits.max_input_bytes, limits.max_raster_bytes, limits.metadata },
+        limits.max_working_bytes,
+        rstd::forward<Args>(args)...);
     if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
     return Ok(opened.unwrap());
 }
@@ -659,7 +661,8 @@ auto open_codec_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> in
               .max_image_bytes             = limits.max_png_image_bytes,
               .max_chunks                  = limits.max_png_chunks,
               .inspect_animation           = true,
-              .account_fixed_working_bytes = limits.account_fixed_working_bytes },
+              .account_fixed_working_bytes = limits.account_fixed_working_bytes,
+              .metadata                    = limits.metadata },
             limits.max_working_bytes,
             working.clone());
         if (opened.is_err()) return Err(source_error(opened.unwrap_err()));
@@ -675,7 +678,8 @@ auto open_codec_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> in
               .max_coefficient_bytes       = limits.max_jpeg_coefficient_bytes,
               .max_output_bytes            = limits.max_raster_bytes,
               .require_eof                 = limits.require_jpeg_eof,
-              .account_fixed_working_bytes = limits.account_fixed_working_bytes },
+              .account_fixed_working_bytes = limits.account_fixed_working_bytes,
+              .metadata                    = limits.metadata },
             limits.max_working_bytes,
             working.clone());
         if (opened.is_err()) return Err(source_error(opened.unwrap_err()));

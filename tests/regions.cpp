@@ -10,6 +10,11 @@ namespace io = rstd::io;
 
 namespace
 {
+#if LITO_FEAT_JPEG || LITO_FEAT_PNG
+constexpr auto tagged_tiff = "II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0"
+                             "\x01\0\0\0\x06\0\0\0\0\0\0\0"_bytes;
+#endif
+
 struct ShortReader {
     slice<u8> bytes;
     usize&    position;
@@ -231,6 +236,21 @@ TEST(ImageRegions, MatchesIndexedAndSixteenBitPixels) {
     }
 }
 
+TEST(ImageRegions, ReadsInsertedPngMetadataBeforePixelRows) {
+    lipng::Image input;
+    input.header = { 1_u32, 1_u32, lipng::ColorType::Grayscale, 8_u8 };
+    input.pixels.push(42_u8);
+    EXPECT_TRUE(input.exif().unwrap().is_none());
+    auto exif = limediameta::Exif::parse(tagged_tiff).unwrap();
+    input.set_exif(exif).unwrap();
+    auto bytes    = lipng::encode(input).unwrap();
+    auto metadata = limediameta::Metadata::collect().unwrap();
+    auto image    = liimage::Image::open(bytes.as_slice(), { .metadata = metadata }).unwrap();
+    EXPECT_EQ(metadata.bytes(limediameta::PacketKind::Exif).unwrap(), tagged_tiff);
+    auto pixels = rstd::move(image).materialize().unwrap();
+    EXPECT_EQ(pixels.bytes(), "\x2a"_bytes);
+}
+
 TEST(ImageRegions, Rgba8UsesTheOpenedPngMetadataAndPreservesStraightAlpha) {
     for (auto interlace : { lipng::Interlace::None, lipng::Interlace::Adam7 }) {
         lipng::Image input;
@@ -259,6 +279,27 @@ TEST(ImageRegions, Rgba8UsesTheOpenedPngMetadataAndPreservesStraightAlpha) {
 #endif
 
 #if LITO_FEAT_JPEG
+TEST(ImageRegions, RetainsJpegMetadataAcrossMaterialization) {
+    auto    original = vertical_jpeg();
+    Vec<u8> tagged;
+    tagged.extend_from_slice("\xff\xd8\xff\xe1\x00\x22"
+                             "Exif\0\0"_bytes);
+    tagged.extend_from_slice(tagged_tiff);
+    tagged.extend_from_slice(original.as_slice().subslice(2_usize, original.len() - 2_usize));
+    auto  metadata = limediameta::Metadata::collect().unwrap();
+    usize position {};
+    auto  image = liimage::Image::open(ShortReader { tagged.as_slice(), position, 1_usize },
+                                       { .metadata = metadata })
+                      .unwrap();
+    EXPECT_EQ(image.info().width, 1_u32);
+    EXPECT_EQ(image.info().height, 17_u32);
+    EXPECT_TRUE(metadata.bytes(limediameta::PacketKind::Exif).is_some());
+    auto pixels = rstd::move(image).materialize().unwrap();
+    EXPECT_EQ(pixels.bytes().len(), 17_usize);
+    auto exif = metadata.exif().unwrap().unwrap();
+    EXPECT_EQ(*exif.orientation(), 6_u16);
+}
+
 TEST(ImageRegions, Rgba8EnforcesCombinedProgressiveJpegWorkingBytes) {
     auto bytes  = vertical_jpeg(true);
     auto opened = liimage::Image::open(bytes.as_slice());

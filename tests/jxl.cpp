@@ -80,6 +80,21 @@ TEST(JxlImage, ProbesBothSignaturesAndDefersReadingTheRaster) {
     }
 }
 
+TEST(JxlImage, CollectsTrailingMetadataFromShortReads) {
+    auto bytes = encoded(true);
+    bytes.extend_from_slice("\0\0\0\x0c"
+                            "xml <x/>"_bytes);
+    auto  metadata = limediameta::Metadata::collect().unwrap();
+    usize position {};
+    auto  image =
+        liimage::Image::open(JxlInput { bytes.as_slice(), position }, { .metadata = metadata })
+            .unwrap();
+    EXPECT_TRUE(metadata.bytes(limediameta::PacketKind::Xmp).is_none());
+    auto result = rstd::move(image).materialize().unwrap();
+    EXPECT_EQ(result.bytes(), pixels);
+    EXPECT_EQ(metadata.bytes(limediameta::PacketKind::Xmp).unwrap(), "<x/>"_bytes);
+}
+
 TEST(JxlImage, ReportsErrorsAndHonorsAccessAndRasterLimits) {
     auto bytes = encoded();
     auto data  = bytes.as_slice();

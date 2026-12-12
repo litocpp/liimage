@@ -3,6 +3,9 @@ module;
 export module liimage;
 export import rstd;
 export import licolor;
+#if LITO_FEAT_JXL
+import lijxl;
+#endif
 #if LITO_FEAT_GIF
 import ligif;
 #endif
@@ -34,7 +37,8 @@ enum class Format
     Jpeg,
     Bmp,
     Webp,
-    Gif
+    Gif,
+    Jxl
 };
 
 enum class ErrorKind
@@ -68,6 +72,12 @@ enum class ErrorKind
 #define LIIMAGE_GIF_ERROR
 #endif
 
+#if LITO_FEAT_JXL
+#define LIIMAGE_JXL_ERROR (Jxl, (lijxl::Error cause;)),
+#else
+#define LIIMAGE_JXL_ERROR
+#endif
+
 class Error {
     RSTD_ENUM(Error,
               (UnknownFormat),
@@ -81,7 +91,8 @@ class Error {
               (Io, (rstd::io::Error cause;)),
               LIIMAGE_PNG_ERROR LIIMAGE_JPEG_ERROR(InvalidBmp),
               (UnsupportedBmp),
-              LIIMAGE_WEBP_ERROR LIIMAGE_GIF_ERROR(UnsupportedFormat, (Format format;)))
+              LIIMAGE_WEBP_ERROR LIIMAGE_GIF_ERROR LIIMAGE_JXL_ERROR(UnsupportedFormat,
+                                                                     (Format format;)))
 
 public:
     auto kind() const noexcept -> ErrorKind;
@@ -91,6 +102,7 @@ public:
 #undef LIIMAGE_JPEG_ERROR
 #undef LIIMAGE_WEBP_ERROR
 #undef LIIMAGE_GIF_ERROR
+#undef LIIMAGE_JXL_ERROR
 
 template<typename T>
 using ImageResult = Result<T, Error>;
@@ -112,7 +124,7 @@ struct TileOptions {
     usize max_tiles { 16 }, max_bands { 2 };
 };
 
-// Flags collected from PNG chunks and JPEG application markers during opening.
+// Color and animation flags reported by the source codec.
 struct ImageMetadata {
     bool srgb {}, has_icc_profile {}, has_gamma_or_chromaticities {}, animated {};
 };
@@ -232,6 +244,9 @@ public:
     // On error the sink can contain an incomplete PNG.
     auto write_png(mut_ref<dyn<rstd::io::Write>> sink,
                    usize max_output_bytes = usize(256 * 1024 * 1024)) && -> ImageResult<empty>;
+    // Encodes a single lossless JPEG XL image, treating the samples as sRGB.
+    auto write_jxl(mut_ref<dyn<rstd::io::Write>> sink,
+                   usize max_output_bytes = usize(256 * 1024 * 1024)) && -> ImageResult<empty>;
     // Writes uncompressed top-down BMP, preserving 8-bit samples and straight alpha.
     auto write_bmp(mut_ref<dyn<rstd::io::Write>> sink,
                    usize max_output_bytes = usize(256 * 1024 * 1024)) && -> ImageResult<empty>;
@@ -253,7 +268,7 @@ struct AnimationFrame {
 };
 
 class Animation {
-#if LITO_FEAT_GIF || LITO_FEAT_WEBP
+#if LITO_FEAT_GIF || LITO_FEAT_WEBP || LITO_FEAT_JXL
     using Decoder = rstd::Choice<
 #if LITO_FEAT_GIF
         rstd::choice_case<Format::Gif, ligif::AnimationDecoder>
@@ -263,6 +278,12 @@ class Animation {
 #endif
 #if LITO_FEAT_WEBP
         rstd::choice_case<Format::Webp, liwebp::AnimationDecoder>
+#endif
+#if LITO_FEAT_JXL
+#if LITO_FEAT_GIF || LITO_FEAT_WEBP
+        ,
+#endif
+        rstd::choice_case<Format::Jxl, lijxl::Decoder>
 #endif
         >;
     Option<Decoder>  decoder_;
@@ -279,7 +300,7 @@ public:
     // The slice must remain valid for the duration of decoding.
     static auto open(slice<u8> bytes, Limits limits = {}, DecodeAllocators allocators = {})
         -> ImageResult<Animation>;
-    // A reader supplies one GIF or animated WebP stream.
+    // A reader supplies one GIF, animated WebP or animated JPEG XL stream.
     static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
                      Limits                                                 limits = {},
                      DecodeAllocators allocators = {}) -> ImageResult<Animation>;
@@ -369,6 +390,11 @@ struct Impl<fmt::Display, liimage::Error> : ImplBase<liimage::Error> {
                 return f.write_fmt(fmt::Arguments::make("{}", cause));
             }
 #endif
+#if LITO_FEAT_JXL
+            RSTD_CASE(Jxl, cause) {
+                return f.write_fmt(fmt::Arguments::make("{}", cause));
+            }
+#endif
 #if LITO_FEAT_GIF
             RSTD_CASE(Gif, cause) {
                 return f.write_fmt(fmt::Arguments::make("{}", cause));
@@ -401,6 +427,11 @@ struct Impl<error::Error, liimage::Error> : DefaultInImpl<error::Error, liimage:
 #endif
 #if LITO_FEAT_WEBP
             RSTD_CASE(Webp, cause) {
+                return Some(dyn<error::Error>::from_ref(cause));
+            }
+#endif
+#if LITO_FEAT_JXL
+            RSTD_CASE(Jxl, cause) {
                 return Some(dyn<error::Error>::from_ref(cause));
             }
 #endif

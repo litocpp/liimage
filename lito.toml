@@ -23,6 +23,9 @@ default = true
 [features.webp]
 default = true
 
+[features.jxl]
+default = true
+
 [features.bmp]
 default = true
 
@@ -38,6 +41,9 @@ sources = ["tests/gif.cpp"]
 [source-groups.webp-tests]
 sources = ["tests/webp.cpp"]
 
+[source-groups.jxl-tests]
+sources = ["tests/jxl.cpp"]
+
 [[test]]
 name = "liimage-tests"
 sources = ["tests/main.cpp", "tests/features.cpp", "tests/regions.cpp", "tests/resize.cpp", "tests/tiles.cpp"]
@@ -45,6 +51,7 @@ when = [
   { condition = "feature.bmp", source-groups = ["bmp-tests"] },
   { condition = "feature.gif", source-groups = ["gif-tests"] },
   { condition = "feature.webp", source-groups = ["webp-tests"] },
+  { condition = "feature.jxl", source-groups = ["jxl-tests"] },
 ]
 
 [profile.base]
@@ -59,6 +66,7 @@ lipng = { version = "0.1.0", condition = "feature.png" }
 lijpeg = { version = "0.1.0", condition = "feature.jpeg" }
 liwebp = { version = "0.1.0", condition = "feature.webp" }
 ligif = { version = "0.1.0", condition = "feature.gif" }
+lijxl = { version = "0.1.0", condition = "feature.jxl" }
 
 [dev-dependencies]
 rstd-test = { version = "0.1.17" }

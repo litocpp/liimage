@@ -4,7 +4,8 @@ import liimage;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
-#if ! LITO_FEAT_PNG || ! LITO_FEAT_JPEG || ! LITO_FEAT_BMP || ! LITO_FEAT_GIF || ! LITO_FEAT_WEBP
+#if ! LITO_FEAT_PNG || ! LITO_FEAT_JPEG || ! LITO_FEAT_BMP || ! LITO_FEAT_GIF || \
+    ! LITO_FEAT_WEBP || ! LITO_FEAT_JXL
 TEST(ImageFeatures, DisabledDecodersAreNotSelected) {
     const auto expect_unknown = [](slice<u8> bytes) {
         auto opened = liimage::Image::open(bytes);
@@ -27,6 +28,11 @@ TEST(ImageFeatures, DisabledDecodersAreNotSelected) {
     ASSERT_TRUE(gif_animation.is_err());
     EXPECT_TRUE(gif_animation.unwrap_err().is_UnknownFormat());
 #endif
+#if ! LITO_FEAT_JXL
+    expect_unknown("\xff\x0a"_bytes);
+    expect_unknown("\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"_bytes);
+    EXPECT_TRUE(liimage::Animation::open("\xff\x0a"_bytes).unwrap_err().is_UnknownFormat());
+#endif
 #if ! LITO_FEAT_WEBP
     const auto webp = "RIFF\0\0\0\0WEBP"_bytes;
     expect_unknown(webp);
@@ -37,7 +43,7 @@ TEST(ImageFeatures, DisabledDecodersAreNotSelected) {
 }
 #endif
 
-#if ! LITO_FEAT_PNG || ! LITO_FEAT_BMP
+#if ! LITO_FEAT_PNG || ! LITO_FEAT_BMP || ! LITO_FEAT_JXL
 TEST(ImageFeatures, DisabledWritersReportTheirFormat) {
     const auto make_image = [] {
         auto pixels =
@@ -45,6 +51,13 @@ TEST(ImageFeatures, DisabledWritersReportTheirFormat) {
                 .unwrap();
         return liimage::Image::from_pixels(rstd::move(pixels)).unwrap();
     };
+#if ! LITO_FEAT_JXL
+    auto jxl = make_image().write_jxl({});
+    ASSERT_TRUE(jxl.is_err());
+    auto jxl_error = jxl.unwrap_err();
+    ASSERT_TRUE(jxl_error.is_UnsupportedFormat());
+    EXPECT_EQ(jxl_error.as_UnsupportedFormat().format, liimage::Format::Jxl);
+#endif
 #if ! LITO_FEAT_PNG
     auto png = make_image().write_png({});
     ASSERT_TRUE(png.is_err());

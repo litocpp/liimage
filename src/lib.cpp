@@ -112,6 +112,11 @@ auto Error::kind() const noexcept -> ErrorKind {
             return codec_error_kind(cause);
         }
 #endif
+#if LITO_FEAT_JXL
+        RSTD_CASE(Jxl, cause) {
+            return codec_error_kind(cause);
+        }
+#endif
 #if LITO_FEAT_WEBP
         RSTD_CASE(Webp, cause) {
             return codec_error_kind(cause);
@@ -663,6 +668,27 @@ auto Image::write_png(mut_ref<dyn<rstd::io::Write>> sink,
     return Err(Error::UnsupportedFormat(Format::Png));
 #endif
 }
+auto Image::write_jxl(mut_ref<dyn<rstd::io::Write>> sink,
+                      usize                         max_output_bytes) && -> ImageResult<empty> {
+#if LITO_FEAT_JXL
+    if (state_.is_none()) return Err(Error::InvalidState());
+    const auto format = info().pixel_format;
+    if (format == licolor::PixelFormat::Cmyk8 || format == licolor::PixelFormat::Cmyk16)
+        return Err(Error::UnsupportedPixels());
+    auto working = (*state_)->allocators.working.clone();
+    auto pixels  = rstd::move(*this).materialize();
+    if (pixels.is_err()) return Err(pixels.unwrap_err());
+    auto encoded = lijxl::encode(
+        pixels->view(), { .max_output_bytes = max_output_bytes }, rstd::move(working));
+    if (encoded.is_err()) return Err(Error::Jxl(encoded.unwrap_err()));
+    auto result = rstd::io::write_all(*sink, encoded->as_slice());
+    if (result.is_err()) return Err(Error::Io(result.unwrap_err()));
+    return Ok(empty {});
+#else
+    return Err(Error::UnsupportedFormat(Format::Jxl));
+#endif
+}
+
 auto Image::write_bmp(mut_ref<dyn<rstd::io::Write>> sink,
                       usize                         max_output_bytes) && -> ImageResult<empty> {
 #if LITO_FEAT_BMP

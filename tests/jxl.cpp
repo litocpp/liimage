@@ -1,6 +1,5 @@
 #include <rstd/test/gtest.hpp>
 import liimage;
-import lijxl;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -17,10 +16,15 @@ struct JxlOutput {
     bool    stall {};
 };
 constexpr auto pixels = "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"_bytes;
-auto           encoded(bool container = false) -> lijxl::EncodedImage {
-    return lijxl::encode({ 2_u32, 2_u32, licolor::PixelFormat::Rgb8, 6_usize, pixels },
-                         { .container = container })
-        .unwrap();
+auto           encoded(bool container = false) -> Vec<u8> {
+    constexpr auto raw    = "\xff\x0a\x08\x10\x10\x09\x08\x04\x01\x00\x48\x00\x4b\x12\xc5\x82"
+                            "\x85\x24\x8a\x8c\x63\x9c\x5c\x20\x08\x00\xff\x9b\x82\x18"_bytes;
+    constexpr auto header = "\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a\x00\x00\x00\x14"
+                            "ftypjxl \x00\x00\x00\x00jxl \x00\x00\x00\x26jxlc"_bytes;
+    Vec<u8>        bytes;
+    if (container) bytes.extend_from_slice(header);
+    bytes.extend_from_slice(raw);
+    return bytes;
 }
 constexpr auto timeline = "\xff\x0a\x08\x40\xc1\xbf\xd4\x01\x80\x5a\x04\xc5\x2d\x01\x08\x04"
                           "\x11\x0c\x08\x04\x48\x65\x96\x26\x37\x47\x07\x00\x34\x00\x4b\x18"
@@ -140,8 +144,8 @@ TEST(JxlImage, WritesCroppedImagesAndPropagatesShortWrites) {
                           .crop({ 0_u32, 0_u32, 2_u32, 1_u32 })
                           .unwrap();
     ASSERT_TRUE(rstd::move(image).write_jxl(dyn<io::Write>::from_ref(output)).is_ok());
-    auto decoded = lijxl::decode(output.bytes.as_slice()).unwrap();
-    EXPECT_EQ(decoded.pixels.bytes(), pixels.subslice(0_usize, 6_usize));
+    auto decoded = liimage::Image::open(output.bytes.as_slice()).unwrap().materialize().unwrap();
+    EXPECT_EQ(decoded.bytes(), pixels.subslice(0_usize, 6_usize));
     auto limited = liimage::Image::open(bytes.as_slice())
                        .unwrap()
                        .write_jxl(dyn<io::Write>::from_ref(output), 2_usize);
@@ -150,4 +154,70 @@ TEST(JxlImage, WritesCroppedImagesAndPropagatesShortWrites) {
     auto failed =
         liimage::Image::open(bytes.as_slice()).unwrap().write_jxl(dyn<io::Write>::from_ref(output));
     EXPECT_TRUE(failed.unwrap_err().is_Io());
+}
+
+TEST(JxlImage, PreservesGrayscaleAlphaAndBigEndianSamples) {
+    using licolor::PixelFormat;
+    const auto roundtrip = [](PixelFormat format, slice<u8> samples) {
+        auto buffer = licolor::PixelBuffer::make(2_u32, 1_u32, format, samples.len()).unwrap();
+        rstd::slice_::copy_from_slice(buffer.view_mut().bytes, samples);
+        JxlOutput output;
+        auto      image = liimage::Image::from_pixels(rstd::move(buffer)).unwrap();
+        ASSERT_TRUE(rstd::move(image).write_jxl(dyn<io::Write>::from_ref(output)).is_ok());
+        auto decoded =
+            liimage::Image::open(output.bytes.as_slice()).unwrap().materialize().unwrap();
+        EXPECT_TRUE(decoded.format() == format);
+        EXPECT_EQ(decoded.bytes(), samples);
+    };
+    roundtrip(PixelFormat::Gray8, "\x17\x82"_bytes);
+    roundtrip(PixelFormat::GrayAlpha16, "\x12\x34\x00\x00\x45\xab\xff\xff"_bytes);
+    roundtrip(PixelFormat::Rgba8, "\x12\x34\x56\x00\x45\x67\x89\xab"_bytes);
+    roundtrip(PixelFormat::Rgb16, pixels);
+}
+
+TEST(JxlImage, CollectsLargeXmpAndExifBoxesWithOffset) {
+    auto bytes = encoded(true);
+    bytes.extend_from_slice("\0\0\x08\x08"
+                            "xml "_bytes);
+    auto start = bytes.len();
+    for (usize i {}; i < 2048_usize; ++i) bytes.push(u8(97));
+    bytes.extend_from_slice("\0\0\0\x12"
+                            "Exif\0\0\0\x02"
+                            "xxII*\0"_bytes);
+    auto metadata = limediameta::Metadata::collect().unwrap();
+    auto image    = liimage::Image::open(bytes.as_slice(), { .metadata = metadata }).unwrap();
+    ASSERT_TRUE(rstd::move(image).materialize().is_ok());
+    EXPECT_EQ(metadata.bytes(limediameta::PacketKind::Xmp).unwrap(),
+              bytes.as_slice().subslice(start, 2048_usize));
+    EXPECT_EQ(metadata.bytes(limediameta::PacketKind::Exif).unwrap(), "II*\0"_bytes);
+}
+
+TEST(JxlImage, EnforcesInputAndWorkingLimits) {
+    auto       bytes       = encoded();
+    const auto check_limit = [&](liimage::Limits limits) {
+        auto opened = liimage::Image::open(bytes.as_slice(), limits);
+        if (opened.is_err()) {
+            EXPECT_TRUE(opened.unwrap_err().kind() == liimage::ErrorKind::Limit);
+            return;
+        }
+        auto decoded = opened.unwrap().materialize();
+        ASSERT_TRUE(decoded.is_err());
+        EXPECT_TRUE(decoded.unwrap_err().kind() == liimage::ErrorKind::Limit);
+    };
+    check_limit({ .max_working_bytes = 1_usize });
+    check_limit({ .max_input_bytes = bytes.len() - 1_usize });
+}
+
+TEST(JxlImage, CollectsGainMapMetadata) {
+    auto bytes  = encoded(true);
+    auto stream = encoded();
+    bytes.extend_from_slice("\0\0\0\x30"
+                            "jhgm\0\0\x02"
+                            "ab\0\0\0\0\0"_bytes);
+    bytes.extend_from_slice(stream.as_slice());
+    auto metadata = limediameta::Metadata::collect().unwrap();
+    auto image    = liimage::Image::open(bytes.as_slice(), { .metadata = metadata }).unwrap();
+    ASSERT_TRUE(rstd::move(image).materialize().is_ok());
+    ASSERT_TRUE(metadata.bytes(limediameta::PacketKind::GainMap).is_some());
+    EXPECT_EQ(metadata.bytes(limediameta::PacketKind::GainMap).unwrap(), "ab"_bytes);
 }

@@ -9,7 +9,10 @@ name = "liimage"
 module = "liimage"
 archive = "liimage"
 sources = ["src/lib.cppm", "src/lib.cpp", "src/source.cpp", "src/resize.cpp", "src/tile.cpp"]
-when = [{ condition = "feature.bmp", source-groups = ["bmp-codec"] }]
+when = [
+  { condition = "feature.bmp", source-groups = ["bmp-codec"] },
+  { condition = "feature.libjxl", source-groups = ["libjxl-codec"] },
+]
 
 [features.jpeg]
 default = true
@@ -26,8 +29,15 @@ default = true
 [features.jxl]
 default = true
 
+[features.libjxl]
+default = false
+enables = ["jxl"]
+
 [features.bmp]
 default = true
+
+[source-groups.libjxl-codec]
+sources = ["src/ffi/libjxl.cppm", "src/libjxl.cpp"]
 
 [source-groups.bmp-codec]
 sources = ["src/bmp.cpp", "src/bmp_header.cpp", "src/bmp_runs.cpp", "src/bmp_writer.cpp"]
@@ -67,7 +77,12 @@ lipng = { version = "0.1.0", condition = "feature.png" }
 lijpeg = { version = "0.1.0", condition = "feature.jpeg" }
 liwebp = { version = "0.1.0", condition = "feature.webp" }
 ligif = { version = "0.1.0", condition = "feature.gif" }
-lijxl = { version = "0.1.0", condition = "feature.jxl" }
+lijxl = { version = "0.1.0", condition = "feature.jxl && !feature.libjxl" }
+
+[external-dependencies.pkg-config.libjxl]
+module = "libjxl"
+version = ">= 0.11"
+condition = "feature.libjxl"
 
 [dev-dependencies]
 rstd-test = { version = "0.1.17" }

@@ -112,7 +112,11 @@ auto Error::kind() const noexcept -> ErrorKind {
             return codec_error_kind(cause);
         }
 #endif
-#if LITO_FEAT_JXL
+#if LITO_FEAT_LIBJXL
+        RSTD_CASE(Jxl) {
+            return ErrorKind::InvalidInput;
+        }
+#elif LITO_FEAT_JXL
         RSTD_CASE(Jxl, cause) {
             return codec_error_kind(cause);
         }
@@ -675,15 +679,23 @@ auto Image::write_jxl(mut_ref<dyn<rstd::io::Write>> sink,
     const auto format = info().pixel_format;
     if (format == licolor::PixelFormat::Cmyk8 || format == licolor::PixelFormat::Cmyk16)
         return Err(Error::UnsupportedPixels());
+#if LITO_FEAT_LIBJXL
+    const auto max_working_bytes = (*state_)->limits.max_working_bytes;
+#endif
     auto working = (*state_)->allocators.working.clone();
     auto pixels  = rstd::move(*this).materialize();
     if (pixels.is_err()) return Err(pixels.unwrap_err());
+#if LITO_FEAT_LIBJXL
+    return encode_libjxl(
+        pixels->view(), sink, max_output_bytes, max_working_bytes, rstd::move(working));
+#else
     auto encoded = lijxl::encode(
         pixels->view(), { .max_output_bytes = max_output_bytes }, rstd::move(working));
     if (encoded.is_err()) return Err(Error::Jxl(encoded.unwrap_err()));
     auto result = rstd::io::write_all(*sink, encoded->as_slice());
     if (result.is_err()) return Err(Error::Io(result.unwrap_err()));
     return Ok(empty {});
+#endif
 #else
     return Err(Error::UnsupportedFormat(Format::Jxl));
 #endif

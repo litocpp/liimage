@@ -230,7 +230,13 @@ public:
 
 #endif
 
-#if LITO_FEAT_GIF || LITO_FEAT_WEBP
+#if LITO_FEAT_LIBJXL
+auto source_error(Error error) -> Error {
+    return error;
+}
+#endif
+
+#if LITO_FEAT_GIF || LITO_FEAT_WEBP || LITO_FEAT_LIBJXL
 template<typename Decoder>
 class MaterializedSource : public ProducerDefaults {
     ImageInfo                    info_;
@@ -251,14 +257,10 @@ class MaterializedSource : public ProducerDefaults {
 
 public:
     MaterializedSource(Decoder         decoder,
-                       Format          format,
+                       ImageInfo       info,
                        bool            allow_materialize,
                        SharedAllocator working)
-        : info_ { decoder.info().width,
-                  decoder.info().height,
-                  decoder.info().pixel_format(),
-                  format,
-                  Access::Materialize },
+        : info_(info),
           allow_materialize_(allow_materialize),
           working_(rstd::move(working)),
           decoder_(Some(rstd::move(decoder))) {}
@@ -288,8 +290,6 @@ public:
 
 #if LITO_FEAT_PNG || LITO_FEAT_JPEG || LITO_FEAT_BMP || LITO_FEAT_GIF || LITO_FEAT_WEBP || \
     LITO_FEAT_JXL
-using BufferedSource =
-    rstd::io::BufReader<Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>, SharedAllocator>;
 constexpr usize image_prefix_bytes(8);
 #if LITO_FEAT_WEBP || LITO_FEAT_JXL
 constexpr usize source_prefix_bytes(12);
@@ -311,9 +311,20 @@ auto make_buffered_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>
 #endif
 
 #if LITO_FEAT_JXL
+auto matches_jxl(slice<u8> prefix) noexcept -> bool {
+#if LITO_FEAT_LIBJXL
+    return JxlStream::matches_signature(prefix);
+#else
+    return lijxl::matches_signature(prefix);
+#endif
+}
+
 auto open_jxl(BufferedSource reader, Limits limits, const SharedAllocator& working)
-    -> ImageResult<lijxl::Decoder> {
+    -> ImageResult<JxlStream> {
     if (limits.account_fixed_working_bytes) limits.max_working_bytes -= reader.capacity();
+#if LITO_FEAT_LIBJXL
+    return JxlStream::open(rstd::move(reader), rstd::move(limits), working.clone());
+#else
     auto decoded = lijxl::Decoder::open_stream(rstd::move(reader),
                                                { .max_input_bytes   = limits.max_input_bytes,
                                                  .max_output_bytes  = limits.max_raster_bytes,
@@ -323,9 +334,15 @@ auto open_jxl(BufferedSource reader, Limits limits, const SharedAllocator& worki
                                                { .extra_planes = false });
     if (decoded.is_err()) return Err(Error::Jxl(decoded.unwrap_err()));
     return Ok(decoded.unwrap());
+#endif
 }
 
-auto jxl_info(const lijxl::Decoder& decoder, Access access) -> ImageInfo {
+auto jxl_info(const JxlStream& decoder, Access access) -> ImageInfo {
+#if LITO_FEAT_LIBJXL
+    auto info   = decoder.info();
+    info.access = access;
+    return info;
+#else
     const auto& h = decoder.info();
     return { h.width,
              h.height,
@@ -337,8 +354,10 @@ auto jxl_info(const lijxl::Decoder& decoder, Access access) -> ImageInfo {
                decoder.original_icc().is_some(),
                ! h.is_srgb() && decoder.pixel_icc().is_none(),
                h.animation.is_some() } };
+#endif
 }
 
+#if ! LITO_FEAT_LIBJXL
 class JxlSource : public ProducerDefaults {
     lijxl::Decoder decoder_;
     bool           allowed_, ready_ {};
@@ -380,22 +399,33 @@ public:
     }
 };
 
-auto read_animation_frame(lijxl::Decoder&         decoder,
+#endif
+
+auto read_animation_frame(JxlStream&              decoder,
                           Format                  format,
                           Limits                  limits,
                           const DecodeAllocators& allocators)
     -> ImageResult<Option<AnimationFrame>> {
     auto decoded = decoder.next_frame(allocators.pixels.clone());
+#if LITO_FEAT_LIBJXL
+    if (decoded.is_err()) return Err(decoded.unwrap_err());
+#else
     if (decoded.is_err()) return Err(Error::Jxl(decoded.unwrap_err()));
+#endif
     if (decoded->is_none()) return Ok(Option<AnimationFrame> {});
-    auto        data  = decoded.unwrap().unwrap();
-    const auto& h     = decoder.info();
-    auto        delay = h.animation->milliseconds(data.info.duration);
+    auto        data = decoded.unwrap().unwrap();
+    const auto& h    = decoder.info();
+#if LITO_FEAT_LIBJXL
+    const auto delay_ms = data.delay_ms;
+#else
+    auto delay = h.animation->milliseconds(data.info.duration);
     if (delay.is_err()) return Err(Error::Jxl(delay.unwrap_err()));
+    const auto delay_ms = delay.unwrap();
+#endif
     auto image = PipelineAccess::image(rstd::move(data.pixels), format, limits, allocators.clone());
     if (image.is_err()) return Err(image.unwrap_err());
     return Ok(Some(AnimationFrame {
-        image.unwrap(), { {}, {}, h.width, h.height }, delay.unwrap(), Disposal::Keep }));
+        image.unwrap(), { {}, {}, h.width, h.height }, delay_ms, Disposal::Keep }));
 }
 #endif
 
@@ -424,8 +454,10 @@ auto open_materialized_source(BufferedSource         reader,
                               const SharedAllocator& working) -> ImageResult<Producer> {
     auto opened = open_prefixed_decoder<Decoder>(rstd::move(reader), limits, working.clone());
     if (opened.is_err()) return Err(opened.unwrap_err());
+    const auto& h = opened->info();
+    ImageInfo   info { h.width, h.height, h.pixel_format(), format, Access::Materialize };
     return make_producer<MaterializedSource<Decoder>>(
-        working, opened.unwrap(), format, limits.allow_full_decode_fallback, working.clone());
+        working, opened.unwrap(), info, limits.allow_full_decode_fallback, working.clone());
 }
 #if LITO_FEAT_GIF
 auto animation_disposal(ligif::Disposal disposal) noexcept -> Disposal {
@@ -526,11 +558,12 @@ auto Animation::open(Box<dyn<rstd::io::Read>, SharedAllocator> input,
     if (peeked_long.is_err()) return Err(Error::Io(peeked_long.unwrap_err()));
     const auto prefix = peeked_long.unwrap();
 #if LITO_FEAT_JXL
-    if (lijxl::matches_signature(prefix)) {
+    if (matches_jxl(prefix)) {
         if (! limits.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
         auto opened = open_jxl(rstd::move(reader), limits, allocators.working);
         if (opened.is_err()) return Err(opened.unwrap_err());
-        if (opened->info().animation.is_none()) return Err(Error::UnsupportedAccess());
+        if (! jxl_info(*opened, Access::Random).metadata.animated)
+            return Err(Error::UnsupportedAccess());
         return Ok(
             Animation(Decoder::with<Format::Jxl>(opened.unwrap()), limits, rstd::move(allocators)));
     }
@@ -558,16 +591,20 @@ auto Animation::info() const noexcept -> ImageInfo {
         return decoder_->visit(
             []<auto format>(rstd::choice_tag<format>, const auto& decoder) -> ImageInfo {
 #if LITO_FEAT_JXL
-                if constexpr (format == Format::Jxl) return jxl_info(decoder, Access::Random);
+                if constexpr (format == Format::Jxl)
+                    return jxl_info(decoder, Access::Random);
+                else
 #endif
-                const auto header = decoder.info();
-                return { header.width,
-                         header.height,
-                         header.pixel_format(),
-                         format,
-                         Access::Random,
-                         false,
-                         { .animated = format == Format::Webp } };
+                {
+                    const auto header = decoder.info();
+                    return { header.width,
+                             header.height,
+                             header.pixel_format(),
+                             format,
+                             Access::Random,
+                             false,
+                             { .animated = format == Format::Webp } };
+                }
             });
     }
 #endif
@@ -609,6 +646,7 @@ auto open_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
     auto reader = made.unwrap();
     auto peeked = reader.peek_prefix(rstd::min(image_prefix_bytes, limits.max_input_bytes));
     if (peeked.is_err()) return Err(Error::Io(peeked.unwrap_err()));
+    [[maybe_unused]]
     const auto prefix = peeked.unwrap();
 
 #if LITO_FEAT_PNG || LITO_FEAT_JPEG
@@ -654,11 +692,17 @@ auto open_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
     if (peeked_long.is_err()) return Err(Error::Io(peeked_long.unwrap_err()));
     const auto long_prefix = peeked_long.unwrap();
 #if LITO_FEAT_JXL
-    if (lijxl::matches_signature(long_prefix)) {
+    if (matches_jxl(long_prefix)) {
         auto opened = open_jxl(rstd::move(reader), limits, working);
         if (opened.is_err()) return Err(opened.unwrap_err());
+#if LITO_FEAT_LIBJXL
+        auto info = jxl_info(*opened, Access::Materialize);
+        return make_producer<MaterializedSource<JxlStream>>(
+            working, opened.unwrap(), info, limits.allow_full_decode_fallback, working.clone());
+#else
         return make_producer<JxlSource>(
             working, opened.unwrap(), limits.allow_full_decode_fallback);
+#endif
     }
 #endif
 #if LITO_FEAT_WEBP

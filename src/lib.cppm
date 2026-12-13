@@ -4,7 +4,7 @@ export module liimage;
 export import rstd;
 export import licolor;
 export import limediameta;
-#if LITO_FEAT_JXL
+#if LITO_FEAT_JXL && ! LITO_FEAT_LIBJXL
 import lijxl;
 #endif
 #if LITO_FEAT_GIF
@@ -73,7 +73,9 @@ enum class ErrorKind
 #define LIIMAGE_GIF_ERROR
 #endif
 
-#if LITO_FEAT_JXL
+#if LITO_FEAT_LIBJXL
+#define LIIMAGE_JXL_ERROR (Jxl),
+#elif LITO_FEAT_JXL
 #define LIIMAGE_JXL_ERROR (Jxl, (lijxl::Error cause;)),
 #else
 #define LIIMAGE_JXL_ERROR
@@ -270,6 +272,25 @@ struct AnimationFrame {
     Disposal disposal = Disposal::Unspecified;
 };
 
+} // namespace liimage
+
+namespace liimage
+{
+using BufferedSource =
+    rstd::io::BufReader<Box<dyn<rstd::io::Read>, SharedAllocator>, SharedAllocator>;
+} // namespace liimage
+
+#if LITO_FEAT_LIBJXL
+#include "libjxl.hpp"
+#elif LITO_FEAT_JXL
+namespace liimage
+{
+using JxlStream = lijxl::Decoder;
+} // namespace liimage
+#endif
+
+export namespace liimage
+{
 class Animation {
 #if LITO_FEAT_GIF || LITO_FEAT_WEBP || LITO_FEAT_JXL
     using Decoder = rstd::Choice<
@@ -286,7 +307,7 @@ class Animation {
 #if LITO_FEAT_GIF || LITO_FEAT_WEBP
         ,
 #endif
-        rstd::choice_case<Format::Jxl, lijxl::Decoder>
+        rstd::choice_case<Format::Jxl, JxlStream>
 #endif
         >;
     Option<Decoder>  decoder_;
@@ -393,7 +414,11 @@ struct Impl<fmt::Display, liimage::Error> : ImplBase<liimage::Error> {
                 return f.write_fmt(fmt::Arguments::make("{}", cause));
             }
 #endif
-#if LITO_FEAT_JXL
+#if LITO_FEAT_LIBJXL
+            RSTD_CASE(Jxl) {
+                return f.write_str("invalid JPEG XL data"_str);
+            }
+#elif LITO_FEAT_JXL
             RSTD_CASE(Jxl, cause) {
                 return f.write_fmt(fmt::Arguments::make("{}", cause));
             }
@@ -433,7 +458,7 @@ struct Impl<error::Error, liimage::Error> : DefaultInImpl<error::Error, liimage:
                 return Some(dyn<error::Error>::from_ref(cause));
             }
 #endif
-#if LITO_FEAT_JXL
+#if LITO_FEAT_JXL && ! LITO_FEAT_LIBJXL
             RSTD_CASE(Jxl, cause) {
                 return Some(dyn<error::Error>::from_ref(cause));
             }

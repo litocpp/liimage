@@ -1,6 +1,6 @@
 [package]
 name = "liimage"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT OR Apache-2.0"
 authors = ["hypengw <hypengwip@gmail.com>"]
 
@@ -72,11 +72,11 @@ rtti = false
 [dependencies]
 limediameta = { version = "0.1.0", pub = true }
 rstd-std = { version = "0.1.17", pub = true }
-licolor = { version = "0.1.0", pub = true }
-lipng = { version = "0.1.0", condition = "feature.png" }
-lijpeg = { version = "0.1.0", condition = "feature.jpeg" }
-liwebp = { version = "0.1.0", condition = "feature.webp" }
-ligif = { version = "0.1.0", condition = "feature.gif" }
+licolor = { version = "0.1.7", pub = true }
+lipng = { version = "0.1.1", condition = "feature.png" }
+lijpeg = { version = "0.1.1", condition = "feature.jpeg" }
+liwebp = { version = "0.1.1", condition = "feature.webp" }
+ligif = { version = "0.1.1", condition = "feature.gif" }
 lijxl = { version = "0.1.0", condition = "feature.jxl && !feature.libjxl" }
 
 [external-dependencies.pkg-config.libjxl]

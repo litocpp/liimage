@@ -1,2 +1,12 @@
+<release version="0.1.1" date="2026-12-13">
+  <description>
+    <ul>
+      <li>Read JPEG XL images and animations and write images with Image::write_jxl.</li>
+      <li>Use lijxl by default or enable the libjxl feature to use the system library.</li>
+      <li>Collect metadata through Image::open and Animation::open with limediameta.</li>
+      <li>Resample Adam7 PNG and multi-scan JPEG rows when generating thumbnails.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.0" date="2026-12-11">
 </release>

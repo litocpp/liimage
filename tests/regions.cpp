@@ -105,6 +105,41 @@ auto vertical_jpeg(bool progressive = false) -> Vec<u8> {
 } // namespace
 
 #if LITO_FEAT_JPEG
+TEST(ImageRegions, ThumbnailStreamsProgressiveJpegAndChecksEoi) {
+    auto            bytes = vertical_jpeg(true);
+    liimage::Limits limits;
+    limits.max_raster_bytes           = usize(8);
+    limits.allow_full_decode_fallback = false;
+    limits.require_jpeg_eof           = true;
+    usize position {};
+    auto  opened =
+        liimage::Image::open(ShortReader { bytes.as_slice(), position, usize(1) }, limits);
+    ASSERT_TRUE(opened.is_ok());
+    auto thumb = opened.unwrap().thumbnail(u32(1), u32(2));
+    ASSERT_TRUE(thumb.is_ok());
+    EXPECT_TRUE(thumb->info().access == liimage::Access::Windowed);
+    EXPECT_LT(position, bytes.len());
+    auto output = thumb.unwrap().materialize_rgba8();
+    ASSERT_TRUE(output.is_ok());
+    EXPECT_EQ(output->bytes(), "\x80\x80\x80\xff\x80\x80\x80\xff"_bytes);
+    EXPECT_EQ(position, bytes.len());
+
+    auto medium = liimage::Image::open(bytes.as_slice(), limits).unwrap().thumbnail(u32(1), u32(8));
+    ASSERT_TRUE(medium.is_ok());
+    EXPECT_TRUE(medium->info().access == liimage::Access::Windowed);
+    auto rows = medium.unwrap().materialize();
+    ASSERT_TRUE(rows.is_ok());
+    EXPECT_EQ(rows->height(), u32(8));
+    EXPECT_EQ(rows->bytes(), "\x80\x80\x80\x80\x80\x80\x80\x80"_bytes);
+
+    bytes.truncate(bytes.len() - usize(2));
+    auto bad = liimage::Image::open(bytes.as_slice(), limits).unwrap().thumbnail(u32(1), u32(2));
+    ASSERT_TRUE(bad.is_ok());
+    auto failed = bad.unwrap().materialize();
+    ASSERT_TRUE(failed.is_err());
+    EXPECT_TRUE(failed.unwrap_err().is_Jpeg());
+}
+
 TEST(ImageRegions, ThumbnailUsesReducedJpegBandsWithinWorkingLimit) {
     auto bytes = jpeg_with_quantizer();
     bytes.extend_from_slice(
@@ -146,6 +181,76 @@ TEST(ImageRegions, ThumbnailUsesReducedJpegBandsWithinWorkingLimit) {
 #endif
 
 #if LITO_FEAT_PNG
+TEST(ImageRegions, ThumbnailStreamsAdam7PassesWithinWorkingLimit) {
+    auto            input = sample_png(u32(257), u32(131), lipng::Interlace::Adam7);
+    auto            bytes = lipng::encode(input).unwrap();
+    liimage::Limits limits;
+    limits.max_working_bytes          = usize(32 * 1024);
+    limits.max_raster_bytes           = usize(23 * 12 * 4);
+    limits.allow_full_decode_fallback = false;
+    usize position {};
+    auto  opened =
+        liimage::Image::open(ShortReader { bytes.as_slice(), position, usize(17) }, limits);
+    ASSERT_TRUE(opened.is_ok());
+    auto first = opened.unwrap().thumbnail(u32(92), u32(92));
+    ASSERT_TRUE(first.is_ok());
+    auto thumb = first.unwrap().thumbnail(u32(23), u32(23));
+    ASSERT_TRUE(thumb.is_ok());
+    EXPECT_LT(position, bytes.len());
+    auto output = thumb.unwrap().materialize_rgba8();
+    ASSERT_TRUE(output.is_ok());
+    EXPECT_EQ(position, bytes.len());
+    EXPECT_EQ(output->width(), u32(23));
+    EXPECT_EQ(output->height(), u32(12));
+
+    input.header.interlace = lipng::Interlace::None;
+    auto plain             = lipng::encode(input).unwrap();
+    auto reference         = liimage::Image::open(plain.as_slice(), limits)
+                                 .unwrap()
+                                 .thumbnail(u32(23), u32(23))
+                                 .unwrap()
+                                 .materialize_rgba8()
+                                 .unwrap();
+    EXPECT_EQ(output->bytes(), reference.bytes());
+
+    limits.max_working_bytes = usize(4096);
+    auto limited =
+        liimage::Image::open(bytes.as_slice(), limits).unwrap().thumbnail(u32(23), u32(23));
+    ASSERT_TRUE(limited.is_ok());
+    auto rejected = limited.unwrap().materialize();
+    ASSERT_TRUE(rejected.is_err());
+    EXPECT_TRUE(rejected.unwrap_err().kind() == liimage::ErrorKind::Limit);
+
+    const auto last = bytes.len() - usize(1);
+    bytes[last]     = u8(bytes[last].get().to_primitive() ^ 1u);
+    auto bad        = liimage::Image::open(bytes.as_slice()).unwrap().thumbnail(u32(23), u32(23));
+    ASSERT_TRUE(bad.is_ok());
+    auto failed = bad.unwrap().materialize();
+    ASSERT_TRUE(failed.is_err());
+    EXPECT_TRUE(failed.unwrap_err().is_Png());
+}
+
+TEST(ImageRegions, ThumbnailStreamsSingleAxisAdam7With16BitAlpha) {
+    for (auto width : { u32(1), u32(19) }) {
+        lipng::Image input;
+        input.header = { width,
+                         u32(19) / width,
+                         lipng::ColorType::GrayscaleAlpha,
+                         u8(16),
+                         lipng::Interlace::Adam7 };
+        for (u32 i {}; i < u32(19); ++i) input.pixels.extend_from_slice("\x42\x35\x61\x78"_bytes);
+        auto bytes = lipng::encode(input).unwrap();
+        auto output =
+            liimage::Image::open(bytes.as_slice(), { .allow_full_decode_fallback = false })
+                .unwrap()
+                .thumbnail(u32(2), u32(2))
+                .unwrap()
+                .materialize();
+        ASSERT_TRUE(output.is_ok());
+        EXPECT_EQ(output->bytes(), "\x42\x35\x61\x78\x42\x35\x61\x78"_bytes);
+    }
+}
+
 TEST(ImageRegions, ShortStreamCropsTallPngWithRowBuffers) {
     auto input      = sample_png(u32(19), u32(700), lipng::Interlace::None);
     auto compressed = lipng::encode(input, { .idat_chunk_bytes = u32(13) });

@@ -31,6 +31,10 @@ auto decode_pixels(lijpeg::StreamDecoder decoder, usize, const SharedAllocator& 
 }
 
 auto jpeg_thumbnail_scale(ImageInfo source, u32 width, u32 height) noexcept -> lijpeg::Scale {
+    // Multiple scans can retain only DC coefficients and refinement masks at 1/8 scale.
+    if (source.access == Access::Materialize && source.width.div_ceil(u32(8)) >= width &&
+        source.height.div_ceil(u32(8)) >= height)
+        return lijpeg::Scale::Eighth;
     const auto shrink = rstd::min(source.width / width, source.height / height);
     if (shrink >= u32(16)) return lijpeg::Scale::Eighth;
     if (shrink >= u32(8)) return lijpeg::Scale::Quarter;
@@ -40,8 +44,10 @@ auto jpeg_thumbnail_scale(ImageInfo source, u32 width, u32 height) noexcept -> l
 
 auto configure_thumbnail(lijpeg::StreamDecoder& decoder, ImageInfo& info, u32 width, u32 height)
     -> ImageResult<empty> {
+    if (info.width != decoder.info().width || info.height != decoder.info().height)
+        return Ok(empty {});
     const auto scale = jpeg_thumbnail_scale(info, width, height);
-    if (scale == lijpeg::Scale::Full) return Ok(empty {});
+    if (scale == lijpeg::Scale::Full && info.access == Access::ForwardRows) return Ok(empty {});
     auto configured = decoder.set_scale(scale);
     if (configured.is_err()) return Err(source_error(configured.unwrap_err()));
     info = source_info(decoder);
@@ -77,8 +83,17 @@ auto decode_pixels(lipng::StreamDecoder decoder, usize limit, const SharedAlloca
     return Ok(expanded.unwrap());
 }
 
-auto configure_thumbnail(lipng::StreamDecoder&, ImageInfo&, u32, u32) -> ImageResult<empty> {
+auto configure_thumbnail(lipng::StreamDecoder&, ImageInfo& info, u32 width, u32 height)
+    -> ImageResult<empty> {
+    if (info.access == Access::Materialize) {
+        info.width  = width;
+        info.height = height;
+    }
     return Ok(empty {});
+}
+
+auto pass_thumbnail(const lipng::StreamDecoder& decoder, const ImageInfo& info) noexcept -> bool {
+    return info.width != decoder.info().width || info.height != decoder.info().height;
 }
 #endif
 
@@ -105,10 +120,20 @@ class CodecSource : public ProducerDefaults {
     Option<licolor::PixelBuffer> discard_;
     u32                          next_row_ {};
 
+    auto decode(const SharedAllocator& output) -> ImageResult<licolor::PixelBuffer> {
+#if LITO_FEAT_PNG
+        if constexpr (rstd::mtp::same_as<Decoder, lipng::StreamDecoder>) {
+            if (pass_thumbnail(*decoder_, info_))
+                return resize_passes(decoder_.take().unwrap(), info_, limits_, working_, output);
+        }
+#endif
+        if (! limits_.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
+        return decode_pixels(decoder_.take().unwrap(), limits_.max_raster_bytes, output);
+    }
+
     auto load_pixels(const SharedAllocator& output) -> ImageResult<empty> {
         if (pixels_.is_some()) return Ok(empty {});
-        if (! limits_.allow_full_decode_fallback) return Err(Error::UnsupportedAccess());
-        auto loaded = decode_pixels(decoder_.take().unwrap(), limits_.max_raster_bytes, output);
+        auto loaded = decode(output);
         if (loaded.is_err()) return Err(loaded.unwrap_err());
         pixels_      = Some(loaded.unwrap());
         info_.access = Access::Random;
@@ -170,7 +195,7 @@ public:
     }
 
     auto shrink_on_load(u32 width, u32 height) -> ImageResult<empty> {
-        if (info_.access != Access::ForwardRows) return Ok(empty {});
+        if (! decoder_) return Ok(empty {});
         return configure_thumbnail(*decoder_, info_, width, height);
     }
 
@@ -187,7 +212,7 @@ public:
         if (decoder_.is_none()) return Ok(empty {});
 #if LITO_FEAT_PNG
         if constexpr (rstd::mtp::same_as<Decoder, lipng::StreamDecoder>) {
-            if (info_.access == Access::Materialize) {
+            if (info_.access == Access::Materialize && ! pass_thumbnail(*decoder_, info_)) {
                 // The expanded raster is produced while the packed PNG pixels are still owned.
                 const auto expanded = raster_bytes(info_.width, info_.height, info_.pixel_format);
                 if (expanded.is_none()) return Err(Error::LimitExceeded());

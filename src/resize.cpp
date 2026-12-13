@@ -135,9 +135,12 @@ struct ResampleRows {
           next_source(vertical.taps(output_y.first).first),
           next_target(output_y.first) {}
 
-    static auto
-    make(ImageInfo input, ImageInfo output, Rect area, usize budget, const SharedAllocator& working)
-        -> ImageResult<ResampleRows> {
+    static auto make(ImageInfo              input,
+                     ImageInfo              output,
+                     Rect                   area,
+                     usize                  budget,
+                     const SharedAllocator& working,
+                     bool                   interlaced = false) -> ImageResult<ResampleRows> {
         const auto   layout = licolor::pixel_layout(input.pixel_format);
         const Axis   horizontal(input.width, output.width), vertical(input.height, output.height);
         const Window columns { area.x.to_primitive(), (area.x + area.width).to_primitive() };
@@ -148,6 +151,8 @@ struct ResampleRows {
         if (row.is_err()) return Err(row.unwrap_err());
         ResampleRows filter(
             row.unwrap(), horizontal, vertical, columns, rows, footprint.first, layout, working);
+        // Interlaced passes contribute to every target row before any row is complete.
+        if (interlaced) filter.slots = rows.end - rows.first;
         auto allocated = filter.allocate(budget);
         if (allocated.is_err()) return Err(allocated.unwrap_err());
         return Ok(rstd::move(filter));
@@ -194,8 +199,9 @@ struct ResampleRows {
         return Ok(empty {});
     }
 
-    template<size_t SampleBytes>
-    void horizontal_filter(mut_ref<double[]> output) const noexcept {
+    template<size_t SampleBytes, bool Sparse = false>
+    void
+    horizontal_filter(mut_ref<double[]> output, size_t first = 0, size_t step = 1) const noexcept {
         const auto pixels      = source_row.bytes();
         const auto coefficient = horizontal_weights.as_slice();
         const auto pixel_size  = SampleBytes * channels;
@@ -205,10 +211,13 @@ struct ResampleRows {
         for (auto x = output_x.first; x < output_x.end; ++x) {
             const auto       window = horizontal.taps(x);
             array<double, 4> sums {};
-            for (auto i = window.first; i < window.end; ++i) {
-                const auto weight =
-                    horizontal.source == horizontal.target ? 1.0 : coefficient[weight_index++];
-                const auto pixel        = (i - source_x) * pixel_size;
+            auto             start = window.first;
+            if constexpr (Sparse) start += (first + step - start % step) % step;
+            auto pixel = (Sparse ? (start - first) / step : start - source_x) * pixel_size;
+            for (auto i = start; i < window.end; i += step, pixel += pixel_size) {
+                const auto weight       = horizontal.source == horizontal.target
+                                              ? 1.0
+                                              : coefficient[weight_index + usize(i - window.first)];
                 double     color_weight = weight;
                 if (has_alpha) {
                     const auto alpha =
@@ -220,6 +229,7 @@ struct ResampleRows {
                     sums[usize(c)] +=
                         sample<SampleBytes>(pixels, usize(pixel + c * SampleBytes)) * color_weight;
             }
+            weight_index += usize(window.end - window.first);
             for (size_t c = 0; c < channels; ++c) output[output_index++] = sums[usize(c)];
         }
     }
@@ -237,25 +247,30 @@ struct ResampleRows {
         return Ok(empty {});
     }
 
-    auto shrink(Region& input, mut_ref<u8[]> output) -> ImageResult<empty> {
-        const auto window  = vertical.taps(next_target);
+    void accumulate(size_t y, bool partial = false) {
+        const auto targets =
+            vertical.source == vertical.target ? Window { y, y + 1 } : vertical.affected_targets(y);
+        const auto end     = rstd::min(targets.end, end_target);
         const auto scratch = slots * row_samples;
+        auto       samples = rows.deref_mut();
+        for (auto i = rstd::cmp::max(targets.first, next_target); i < end; ++i) {
+            const auto weight = vertical.weight(y, vertical.center(i));
+            const auto index  = i % slots;
+            const auto sum    = index * row_samples;
+            if (! partial) totals[usize(index)] += weight;
+            for (size_t j = 0; j < row_samples; ++j)
+                samples[usize(sum + j)] += weight * samples[usize(scratch + j)];
+        }
+    }
+
+    auto shrink(Region& input, mut_ref<u8[]> output) -> ImageResult<empty> {
+        const auto window = vertical.taps(next_target);
         while (next_source < window.end) {
-            const auto y       = next_source;
-            const auto targets = vertical.affected_targets(y);
-            auto       ready   = load_source(input, slots);
+            const auto y     = next_source;
+            auto       ready = load_source(input, slots);
             if (ready.is_err()) return ready;
             // Each input row intersects at most seven consecutive output rows.
-            const auto end     = rstd::min(targets.end, end_target);
-            auto       samples = rows.deref_mut();
-            for (auto i = rstd::cmp::max(targets.first, next_target); i < end; ++i) {
-                const auto weight = vertical.weight(y, vertical.center(i));
-                const auto index  = i % slots;
-                const auto sum    = index * row_samples;
-                totals[usize(index)] += weight;
-                for (size_t j = 0; j < row_samples; ++j)
-                    samples[usize(sum + j)] += weight * samples[usize(scratch + j)];
-            }
+            accumulate(y);
         }
 
         const auto index = next_target % slots;
@@ -399,6 +414,62 @@ struct LocalResize : ProducerDefaults {
     auto finish() -> ImageResult<empty> { return input.finish(); }
 };
 } // namespace
+
+#if LITO_FEAT_PNG
+auto resize_passes(lipng::StreamDecoder   decoder,
+                   ImageInfo              output,
+                   Limits                 limits,
+                   const SharedAllocator& working,
+                   const SharedAllocator& pixels) -> ImageResult<licolor::PixelBuffer> {
+    auto input      = output;
+    input.width     = decoder.info().width;
+    input.height    = decoder.info().height;
+    const auto size = raster_bytes(output.width, output.height, output.pixel_format);
+    if (size.is_none() || *size > rstd::min(limits.max_working_bytes, limits.max_raster_bytes))
+        return Err(Error::LimitExceeded());
+    auto made = ResampleRows::make(input,
+                                   output,
+                                   { u32(), u32(), output.width, output.height },
+                                   limits.max_working_bytes - *size,
+                                   working,
+                                   true);
+    if (made.is_err()) return Err(made.unwrap_err());
+    auto filter   = made.unwrap();
+    auto reserved = decoder.reserve_working_bytes(filter.bytes + *size);
+    if (reserved.is_err()) return Err(Error::Png(reserved.unwrap_err()));
+    for (;;) {
+        auto read = decoder.read_pass_row(filter.source_row.view_mut().bytes);
+        if (read.is_err()) return Err(Error::Png(read.unwrap_err()));
+        auto pass = read.unwrap();
+        if (pass.is_none()) break;
+        auto       row = filter.rows.deref_mut().subslice(usize(filter.slots * filter.row_samples),
+                                                          usize(filter.row_samples));
+        const auto x = pass->x.to_primitive(), step = pass->step.to_primitive();
+        if (filter.sample_bytes == 1)
+            filter.horizontal_filter<1, true>(row, x, step);
+        else
+            filter.horizontal_filter<2, true>(row, x, step);
+        filter.accumulate(pass->y.to_primitive(), true);
+    }
+    auto finished = decoder.finish();
+    if (finished.is_err()) return Err(Error::Png(finished.unwrap_err()));
+    auto result = raster(output.width, output.height, output.pixel_format, *size, pixels);
+    if (result.is_err()) return result;
+    for (size_t y = 0; y < filter.slots; ++y) {
+        const auto taps  = filter.vertical.taps(y);
+        double     total = 0.0;
+        for (auto i = taps.first; i < taps.end; ++i)
+            total += filter.vertical.weight(i, filter.vertical.center(y));
+        auto row = result->view_mut().row(u32(y));
+        if (row.is_err()) return Err(pixel_error(row.unwrap_err()));
+        filter.render(filter.rows.as_slice().subslice(usize(y * filter.row_samples),
+                                                      usize(filter.row_samples)),
+                      total,
+                      row.unwrap());
+    }
+    return result;
+}
+#endif
 
 auto make_resize(Region input, u32 width, u32 height, Limits limits, const SharedAllocator& working)
     -> ImageResult<Producer> {

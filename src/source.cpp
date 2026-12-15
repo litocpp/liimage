@@ -23,13 +23,6 @@ auto source_error(lijpeg::Error error) -> Error {
     return Error::Jpeg(rstd::move(error));
 }
 
-auto decode_pixels(lijpeg::StreamDecoder decoder, usize, const SharedAllocator& pixels)
-    -> ImageResult<licolor::PixelBuffer> {
-    auto decoded = rstd::move(decoder).decode(pixels.clone());
-    if (decoded.is_err()) return Err(source_error(decoded.unwrap_err()));
-    return Ok(rstd::move(decoded.unwrap().pixels));
-}
-
 auto jpeg_thumbnail_scale(ImageInfo source, u32 width, u32 height) noexcept -> lijpeg::Scale {
     // Multiple scans can retain only DC coefficients and refinement masks at 1/8 scale.
     if (source.access == Access::Materialize && source.width.div_ceil(u32(8)) >= width &&
@@ -98,8 +91,28 @@ auto pass_thumbnail(const lipng::StreamDecoder& decoder, const ImageInfo& info) 
 #endif
 
 #if LITO_FEAT_WEBP
+auto source_info(const liwebp::StreamDecoder& decoder) noexcept -> ImageInfo {
+    const auto& info = decoder.info();
+    return { info.width, info.height, info.pixel_format(), Format::Webp, Access::Materialize };
+}
+
 auto source_error(liwebp::Error error) -> Error {
     return Error::Webp(rstd::move(error));
+}
+
+auto configure_thumbnail(liwebp::StreamDecoder&, ImageInfo& info, u32, u32) -> ImageResult<empty> {
+    info.access = Access::ForwardRows;
+    return Ok(empty {});
+}
+#endif
+
+#if LITO_FEAT_JPEG || LITO_FEAT_WEBP
+template<typename Decoder>
+auto decode_pixels(Decoder decoder, usize, const SharedAllocator& pixels)
+    -> ImageResult<licolor::PixelBuffer> {
+    auto decoded = rstd::move(decoder).decode(pixels.clone());
+    if (decoded.is_err()) return Err(source_error(decoded.unwrap_err()));
+    return Ok(rstd::move(decoded.unwrap().pixels));
 }
 #endif
 
@@ -109,7 +122,7 @@ auto source_error(ligif::Error error) -> Error {
 }
 #endif
 
-#if LITO_FEAT_PNG || LITO_FEAT_JPEG
+#if LITO_FEAT_PNG || LITO_FEAT_JPEG || LITO_FEAT_WEBP
 template<typename Decoder>
 class CodecSource : public ProducerDefaults {
     ImageInfo                    info_;
@@ -236,7 +249,7 @@ auto source_error(Error error) -> Error {
 }
 #endif
 
-#if LITO_FEAT_GIF || LITO_FEAT_WEBP || LITO_FEAT_LIBJXL
+#if LITO_FEAT_GIF || LITO_FEAT_LIBJXL
 template<typename Decoder>
 class MaterializedSource : public ProducerDefaults {
     ImageInfo                    info_;
@@ -447,18 +460,6 @@ auto open_prefixed_decoder(BufferedSource reader, Limits limits, Args&&... args)
     return Ok(opened.unwrap());
 }
 
-template<typename Decoder>
-auto open_materialized_source(BufferedSource         reader,
-                              Format                 format,
-                              Limits                 limits,
-                              const SharedAllocator& working) -> ImageResult<Producer> {
-    auto opened = open_prefixed_decoder<Decoder>(rstd::move(reader), limits, working.clone());
-    if (opened.is_err()) return Err(opened.unwrap_err());
-    const auto& h = opened->info();
-    ImageInfo   info { h.width, h.height, h.pixel_format(), format, Access::Materialize };
-    return make_producer<MaterializedSource<Decoder>>(
-        working, opened.unwrap(), info, limits.allow_full_decode_fallback, working.clone());
-}
 #if LITO_FEAT_GIF
 auto animation_disposal(ligif::Disposal disposal) noexcept -> Disposal {
     switch (disposal) {
@@ -682,8 +683,13 @@ auto open_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
 #if LITO_FEAT_GIF
     if (ligif::matches_signature(prefix)) {
         if (! limits.allow_gif_first_frame) return Err(Error::UnsupportedAccess());
-        return open_materialized_source<ligif::StreamDecoder>(
-            rstd::move(reader), Format::Gif, limits, working);
+        auto opened = open_prefixed_decoder<ligif::StreamDecoder>(
+            rstd::move(reader), limits, working.clone());
+        if (opened.is_err()) return Err(opened.unwrap_err());
+        const auto& h = opened->info();
+        ImageInfo   info { h.width, h.height, h.pixel_format(), Format::Gif, Access::Materialize };
+        return make_producer<MaterializedSource<ligif::StreamDecoder>>(
+            working, opened.unwrap(), info, limits.allow_full_decode_fallback, working.clone());
     }
 #endif
 #if LITO_FEAT_WEBP || LITO_FEAT_JXL
@@ -707,8 +713,11 @@ auto open_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
 #endif
 #if LITO_FEAT_WEBP
     if (liwebp::matches_signature(long_prefix)) {
-        return open_materialized_source<liwebp::StreamDecoder>(
-            rstd::move(reader), Format::Webp, limits, working);
+        auto opened = open_prefixed_decoder<liwebp::StreamDecoder>(
+            rstd::move(reader), limits, working.clone());
+        if (opened.is_err()) return Err(opened.unwrap_err());
+        return make_producer<CodecSource<liwebp::StreamDecoder>>(
+            working, opened.unwrap(), limits, working.clone());
     }
 #endif
     if (request < source_prefix_bytes && long_prefix.len() == request)

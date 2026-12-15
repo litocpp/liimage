@@ -387,6 +387,10 @@ struct ForwardResize : ProducerDefaults {
         return filter.prepare(input, rect.y, destination);
     }
 
+    auto reserve_working_bytes(usize bytes) -> ImageResult<empty> {
+        return PipelineAccess::reserve_working_bytes(input, bytes);
+    }
+
     auto finish() -> ImageResult<empty> { return input.finish(); }
 };
 
@@ -490,6 +494,10 @@ auto make_resize(Region input, u32 width, u32 height, Limits limits, const Share
     auto filter =
         ResampleRows::make(info, output, { u32(), u32(), width, height }, budget, working);
     if (filter.is_err()) return Err(filter.unwrap_err());
+    if (limits.account_fixed_working_bytes) {
+        auto reserved = PipelineAccess::reserve_working_bytes(input, filter->bytes);
+        if (reserved.is_err()) return Err(reserved.unwrap_err());
+    }
     return make_producer<ForwardResize>(working, rstd::move(input), output, filter.unwrap());
 }
 } // namespace liimage

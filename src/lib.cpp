@@ -219,6 +219,11 @@ auto PipelineAccess::status(const Region& region) noexcept -> ProducerStatus {
     return region.state_.is_some() ? (*region.state_)->status() : ProducerStatus {};
 }
 
+auto PipelineAccess::reserve_working_bytes(Region& region, usize bytes) -> ImageResult<empty> {
+    if (! region.state_ || ! (*region.state_)->producer) return Err(Error::InvalidState());
+    return (*(*region.state_)->producer)->reserve_working_bytes(bytes);
+}
+
 namespace
 {
 struct MemoryProducer : ProducerDefaults {
@@ -409,7 +414,8 @@ auto Image::resize(u32 width, u32 height) && -> ImageResult<Image> {
 
     const auto limits     = (*state_)->limits;
     auto       allocators = (*state_)->allocators.clone();
-    auto       region     = rstd::move(*this).region();
+    // ForwardResize reads full rows in order and keeps its own filter window.
+    auto region = open_region(state_);
     if (region.is_err()) return Err(region.unwrap_err());
     auto resized = make_resize(region.unwrap(), width, height, limits, allocators.working);
     if (resized.is_err()) return Err(resized.unwrap_err());

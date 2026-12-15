@@ -68,6 +68,7 @@ struct PipelineAccess {
         -> ImageResult<Image>;
     static auto region(Producer producer, const SharedAllocator& working) -> ImageResult<Region>;
     static auto status(const Region& region) noexcept -> ProducerStatus;
+    static auto reserve_working_bytes(Region& region, usize bytes) -> ImageResult<empty>;
 };
 
 auto open_source(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input, Limits limits, const SharedAllocator& working,

@@ -152,7 +152,7 @@ struct Limits {
     bool  allow_full_decode_fallback = true;
     bool  require_jpeg_eof           = false;
     bool  png_jpeg_only              = false;
-    // Charges fixed PNG and JPEG decoder allocations to the working limit.
+    // Charges fixed PNG/JPEG decoder allocations and forward resize buffers to the working limit.
     bool account_fixed_working_bytes = false;
     // Disable still-image access to GIF when the caller will use Animation instead.
     bool allow_gif_first_frame = true;
@@ -236,7 +236,7 @@ public:
     // Uses pixel-centered Lanczos3 with premultiplied alpha.
     auto resize(u32 width, u32 height) && -> ImageResult<Image>;
     // Fits within the box, preserving aspect ratio to the nearest pixel without enlarging.
-    // An uncropped baseline JPEG may be decoded at reduced resolution.
+    // JPEG may decode at reduced resolution. Shrinking a static WebP uses forward rows.
     auto thumbnail(u32 max_width, u32 max_height) && -> ImageResult<Image>;
     // Random sources cache rectangles. Forward sources cache full-width tile bands.
     // The working limit can reduce the number of retained tiles or bands.

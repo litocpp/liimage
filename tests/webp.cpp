@@ -199,16 +199,117 @@ TEST(WebpSource, ThumbnailsMatchMemoryInput) {
     auto memory   = liimage::Image::from_pixels(rstd::move(pixels)).unwrap();
     auto expected = rstd::move(memory).thumbnail(u32(2), u32(2)).unwrap().materialize().unwrap();
 
-    auto opened = liimage::Image::open(encoded);
+    const liimage::Limits limits { .max_raster_bytes           = usize(8),
+                                   .allow_full_decode_fallback = false };
+    auto                  opened = liimage::Image::open(encoded, limits);
     ASSERT_TRUE(opened.is_ok());
     auto thumbnail = opened.unwrap().thumbnail(u32(2), u32(2));
     ASSERT_TRUE(thumbnail.is_ok());
-    auto decoded = thumbnail.unwrap().materialize();
+    EXPECT_TRUE(thumbnail->info().access == liimage::Access::Windowed);
+    auto decoded = thumbnail.unwrap().materialize_rgba8();
     ASSERT_TRUE(decoded.is_ok());
     auto output = decoded.unwrap();
     EXPECT_EQ(output.width(), u32(2));
     EXPECT_EQ(output.height(), u32(1));
     EXPECT_EQ(output.bytes(), expected.bytes());
+}
+
+TEST(WebpSource, ReducesVp8WithinRowBudget) {
+    // A 129x513 VP8 image. Even the unpadded YUV planes exceed the working limit.
+    constexpr auto black = "\x52\x49\x46\x46\xc0\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x20"
+                           "\xb4\x00\x00\x00\x90\x13\x00\x9d\x01\x2a\x81\x00\x01\x02\x3e\x9d"
+                           "\x4e\xa4\x4e\x25\xa4\x23\xa2\x20\x28\x00\xb0\x13\x89\x69\x6e\xe1"
+                           "\x77\x61\x1b\x40\x07\xa2\x01\x5d\xcb\xc5\xc9\xc8\x7b\xed\x93\x90"
+                           "\xf7\xdb\x27\x21\xef\xb6\x4e\x43\xdf\x6c\x9c\x87\xbe\xd9\x39\x0f"
+                           "\x7d\xb2\x72\x1e\xfb\x64\xe4\x3d\xf6\xc9\xc8\x7b\xed\x93\x90\xf7"
+                           "\xdb\x27\x21\xef\xb6\x4e\x43\xdf\x6c\x9c\x87\xbe\xd9\x39\x0f\x7d"
+                           "\xb2\x72\x1e\xfb\x64\xe4\x3d\xf6\xc9\xc8\x7b\xed\x93\x90\xf7\xdb"
+                           "\x27\x21\xef\xb6\x4e\x43\xdf\x6c\x9c\x87\xbe\xd9\x39\x0f\x7d\xb2"
+                           "\x72\x1e\xfb\x64\xe4\x3d\xf6\xc9\xc8\x7b\xed\x93\x90\xf7\xdb\x27"
+                           "\x21\xef\xb6\x4e\x43\xdf\x6c\x9c\x87\xbe\xd9\x39\x0f\x7d\xb2\x72"
+                           "\x1e\xfb\x64\xe4\x3d\xf6\xc9\x88\x00\x00\xfe\xfb\x65\x00\x00\x00"
+                           "\x00\x00\x00\x00\x00\x00\x00\x00"_bytes;
+    using rstd::alloc::BudgetAllocator;
+    using rstd::alloc::SharedAllocator;
+    const liimage::Limits limits {
+        .max_raster_bytes            = usize(8 * 32 * 4),
+        .max_working_bytes           = usize(64 * 1024),
+        .allow_full_decode_fallback  = false,
+        .account_fixed_working_bytes = true,
+    };
+    auto work   = BudgetAllocator<>::try_make(limits.max_working_bytes).unwrap();
+    auto output = BudgetAllocator<>::try_make(limits.max_raster_bytes).unwrap();
+    auto opened = liimage::Image::open(
+        black,
+        limits,
+        { SharedAllocator::make(work.clone()), SharedAllocator::make(output.clone()) });
+    ASSERT_TRUE(opened.is_ok());
+    auto thumb = opened.unwrap().thumbnail(u32(32), u32(32));
+    ASSERT_TRUE(thumb.is_ok());
+    EXPECT_TRUE(thumb->info().access == liimage::Access::Windowed);
+    auto pixels = thumb.unwrap().materialize_rgba8();
+    ASSERT_TRUE(pixels.is_ok());
+    EXPECT_EQ(pixels->width(), u32(8));
+    EXPECT_EQ(pixels->height(), u32(32));
+    EXPECT_EQ(work.statistics().live_bytes, usize());
+    EXPECT_EQ(output.statistics().live_bytes, limits.max_raster_bytes);
+    for (usize i {}; i < pixels->bytes().len(); i += usize(4))
+        EXPECT_EQ(pixels->bytes().subslice(i, usize(4)), "\0\0\0\xff"_bytes);
+
+    // The output and resampling window fit separately but not simultaneously.
+    auto tight             = limits;
+    tight.max_raster_bytes = tight.max_working_bytes = usize(160 * 1024);
+    usize      position {};
+    auto       source     = liimage::Image::open(CountingInput { black, position }, tight).unwrap();
+    const auto header_end = position;
+    auto       larger     = rstd::move(source).thumbnail(u32(100), u32(400)).unwrap();
+    auto       limited    = rstd::move(larger).materialize_rgba8();
+    ASSERT_TRUE(limited.is_err());
+    EXPECT_TRUE(limited.unwrap_err().kind() == liimage::ErrorKind::Limit);
+    EXPECT_EQ(position, header_end);
+}
+
+TEST(WebpSource, ThumbnailChecksRiffEndAndTrailingMetadata) {
+    Vec<u8> bytes;
+    bytes.extend_from_slice("RIFF\x62\0\0\0WEBPVP8X\x0a\0\0\0\x14\0\0\0\x02\0\0\x01\0\0"_bytes);
+    bytes.extend_from_slice(encoded.subslice(usize(12), encoded.len() - usize(12)));
+    bytes.extend_from_slice("XMP \x03\0\0\0abc\0"_bytes);
+    const auto end = bytes.len();
+    bytes.extend_from_slice("next stream"_bytes);
+    auto  metadata = limediameta::Metadata::collect().unwrap();
+    usize position {};
+    auto  opened =
+        liimage::Image::open(CountingInput { bytes.as_slice(), position },
+                             { .allow_full_decode_fallback = false, .metadata = metadata });
+    ASSERT_TRUE(opened.is_ok());
+    auto thumb = opened.unwrap().thumbnail(u32(2), u32(2));
+    ASSERT_TRUE(thumb.is_ok());
+    EXPECT_LT(position, end);
+    EXPECT_TRUE(metadata.bytes(limediameta::PacketKind::Xmp).is_none());
+    ASSERT_TRUE(thumb.unwrap().materialize().is_ok());
+    EXPECT_EQ(position, end);
+    EXPECT_EQ(metadata.bytes(limediameta::PacketKind::Xmp).unwrap(), "abc"_bytes);
+
+    bytes.truncate(end - usize(1));
+    auto bad = liimage::Image::open(bytes.as_slice()).unwrap().thumbnail(u32(2), u32(2));
+    ASSERT_TRUE(bad.is_ok());
+    auto incomplete = bad.unwrap().materialize();
+    ASSERT_TRUE(incomplete.is_err());
+    EXPECT_TRUE(incomplete.unwrap_err().is_Webp());
+}
+
+TEST(WebpSource, RowAccessDoesNotRelaxRasterLimits) {
+    const liimage::Limits limits { .max_raster_bytes = usize(7) };
+    auto                  opened = liimage::Image::open(encoded, limits);
+    ASSERT_TRUE(opened.is_ok());
+    auto full = opened.unwrap().materialize();
+    ASSERT_TRUE(full.is_err());
+    EXPECT_TRUE(full.unwrap_err().kind() == liimage::ErrorKind::Limit);
+    auto thumbnail = liimage::Image::open(encoded, limits).unwrap().thumbnail(u32(2), u32(2));
+    ASSERT_TRUE(thumbnail.is_ok());
+    auto oversized = thumbnail.unwrap().materialize();
+    ASSERT_TRUE(oversized.is_err());
+    EXPECT_TRUE(oversized.unwrap_err().kind() == liimage::ErrorKind::Limit);
 }
 
 TEST(WebpSource, RespectsFullDecodePolicy) {
@@ -218,6 +319,9 @@ TEST(WebpSource, RespectsFullDecodePolicy) {
     auto decoded = opened.unwrap().materialize();
     ASSERT_TRUE(decoded.is_err());
     EXPECT_TRUE(decoded.unwrap_err().is_UnsupportedAccess());
+    auto unchanged = liimage::Image::open(encoded, limits).unwrap().thumbnail(u32(3), u32(2));
+    ASSERT_TRUE(unchanged.is_ok());
+    EXPECT_TRUE(unchanged->info().access == liimage::Access::Materialize);
 }
 
 TEST(WebpSource, KeepsCodecErrorOnTruncatedInput) {
